@@ -1,3 +1,4 @@
+import mimetypes
 import os
 import uuid
 from pathlib import Path
@@ -7,7 +8,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
-from ..database import get_db
+from ..database import BACKEND_DIR, get_db
 from ..models import Receipt, User
 from ..schemas import ReceiptOut
 
@@ -16,8 +17,24 @@ router = APIRouter(prefix="/receipts", tags=["receipts"])
 MAX_FILE_SIZE = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
 ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
-UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", Path(__file__).resolve().parents[1] / "uploads"))
+_configured_upload_dir = Path(os.getenv("UPLOAD_DIR", "uploads"))
+UPLOAD_DIR = (
+    _configured_upload_dir
+    if _configured_upload_dir.is_absolute()
+    else (BACKEND_DIR / _configured_upload_dir).resolve()
+)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_receipt_path(file_path: str) -> Path:
+    path = Path(file_path)
+    if path.is_file():
+        return path
+    if not path.is_absolute():
+        anchored = (BACKEND_DIR / path).resolve()
+        if anchored.is_file():
+            return anchored
+    return path
 
 
 def validate_and_save(upload: UploadFile) -> tuple[str, str]:
@@ -104,16 +121,30 @@ def receipt_details(receipt_id: int, db: Session = Depends(get_db), current_user
 @router.get("/{receipt_id}/download")
 def download_receipt(receipt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     receipt = owned_receipt(receipt_id, db, current_user)
-    path = Path(receipt.file_path)
+    path = resolve_receipt_path(receipt.file_path)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Receipt file not found")
     return FileResponse(path, filename=receipt.original_filename)
 
 
+@router.get("/{receipt_id}/preview")
+def preview_receipt(receipt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    receipt = owned_receipt(receipt_id, db, current_user)
+    path = resolve_receipt_path(receipt.file_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Receipt file not found")
+    media_type = mimetypes.guess_type(receipt.original_filename)[0] or "application/octet-stream"
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={"Content-Disposition": f'inline; filename="{receipt.stored_filename}"'},
+    )
+
+
 @router.delete("/{receipt_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_receipt(receipt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     receipt = owned_receipt(receipt_id, db, current_user)
-    path = Path(receipt.file_path)
+    path = resolve_receipt_path(receipt.file_path)
     if path.is_file():
         path.unlink()
     db.delete(receipt)

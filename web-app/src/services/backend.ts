@@ -43,6 +43,44 @@ export interface OcrField {
   confidence: string
 }
 
+export interface ExtractionFieldDefinition {
+  key: string
+  label: string
+  data_type: 'text' | 'number' | 'currency' | 'date'
+  enabled: boolean
+  description: string
+  synonyms: string[]
+}
+
+export interface ExtractionTemplate {
+  id: number
+  name: string
+  document_type: string
+  fields: ExtractionFieldDefinition[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ExtractedField {
+  key: string
+  label: string
+  section?: string
+  value: string | null
+  confidence: 'high' | 'review' | 'not_found' | 'manual'
+}
+
+export interface ReceiptLineItem {
+  description: string
+  category: string | null
+  quantity: string | null
+  unit_price: string | null
+  total: string | null
+  confidence: 'high' | 'review' | 'manual'
+}
+
+export type OcrEngine = 'gemini' | 'tesseract' | 'paddle' | 'trocr'
+export type OcrLanguage = 'eng' | 'kan' | 'eng+kan'
+
 export interface OcrResult {
   receipt_id: number
   processing_status: string
@@ -53,6 +91,12 @@ export interface OcrResult {
   amount: OcrField
   payment_method: OcrField
   reference_number: OcrField
+  fields: ExtractedField[]
+  items: ReceiptLineItem[]
+  engine: string | null
+  warnings: string[]
+  template_id: number | null
+  saved: boolean
   message: string | null
 }
 
@@ -129,9 +173,81 @@ export async function downloadReceipt(receipt: Receipt): Promise<void> {
   saveBlob(data, receipt.original_filename)
 }
 
-export async function scanReceipt(receiptId: number): Promise<OcrResult> {
-  const { data } = await api.post<OcrResult>(`/ocr/${receiptId}`)
+export async function scanReceipt(
+  receiptId: number,
+  engine: OcrEngine = 'tesseract',
+  language: OcrLanguage = 'eng+kan',
+  templateId?: number,
+  consent = false,
+): Promise<OcrResult> {
+  const { data } = await api.post<OcrResult>(`/ocr/${receiptId}`, null, {
+    params: { engine, language, template_id: templateId, consent },
+  })
   return data
+}
+
+export async function listExtractionTemplates(): Promise<ExtractionTemplate[]> {
+  const { data } = await api.get<ExtractionTemplate[]>('/ocr/templates')
+  return data
+}
+
+export async function createExtractionTemplate(
+  template: Pick<ExtractionTemplate, 'name' | 'document_type' | 'fields'>,
+): Promise<ExtractionTemplate> {
+  const { data } = await api.post<ExtractionTemplate>('/ocr/templates', template)
+  return data
+}
+
+export async function updateExtractionTemplate(
+  id: number,
+  template: Pick<ExtractionTemplate, 'name' | 'document_type' | 'fields'>,
+): Promise<ExtractionTemplate> {
+  const { data } = await api.put<ExtractionTemplate>(`/ocr/templates/${id}`, template)
+  return data
+}
+
+export async function deleteExtractionTemplate(id: number): Promise<void> {
+  await api.delete(`/ocr/templates/${id}`)
+}
+
+export async function getReceiptExtraction(receiptId: number): Promise<OcrResult> {
+  const { data } = await api.get<OcrResult>(`/ocr/${receiptId}/extraction`)
+  return data
+}
+
+export async function saveReceiptExtraction(
+  receiptId: number,
+  extraction: Pick<OcrResult, 'fields' | 'items' | 'template_id'>,
+): Promise<OcrResult> {
+  const { data } = await api.put<OcrResult>(`/ocr/${receiptId}/extraction`, extraction)
+  return data
+}
+
+export async function getReceiptPreview(receiptId: number): Promise<Blob> {
+  const { data } = await api.get<Blob>(`/receipts/${receiptId}/preview`, { responseType: 'blob' })
+  return data
+}
+
+export async function downloadReceiptPdfs(receiptIds: number[], includeRawText: boolean): Promise<void> {
+  const { data, headers } = await api.post<Blob>(
+    '/exports/receipts/pdf',
+    { receipt_ids: receiptIds, include_raw_text: includeRawText },
+    { responseType: 'blob' },
+  )
+  const disposition = headers['content-disposition'] as string | undefined
+  const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'receipt-extractions.pdf'
+  saveBlob(data, filename)
+}
+
+export async function downloadReceiptExcels(receiptIds: number[], includeRawText: boolean): Promise<void> {
+  const { data, headers } = await api.post<Blob>(
+    '/exports/receipts/excel',
+    { receipt_ids: receiptIds, include_raw_text: includeRawText },
+    { responseType: 'blob' },
+  )
+  const disposition = headers['content-disposition'] as string | undefined
+  const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'receipt-extractions.xlsx'
+  saveBlob(data, filename)
 }
 
 export async function listTransactions(filters: TransactionFilters): Promise<Transaction[]> {

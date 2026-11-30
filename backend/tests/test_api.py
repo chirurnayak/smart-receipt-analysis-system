@@ -1,10 +1,12 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-import pytesseract
+import jwt
 
+from app.database import BACKEND_DIR, _resolve_database_url
 from app.models import Transaction
 from app.services.ocr_service import extract_fields
+from app.services.ocr_service import OCRProcessingError
 from app.services.export_service import excel_report, pdf_report
 
 
@@ -26,6 +28,28 @@ def test_current_user_and_unauthorized(client, auth_headers):
     response = client.get("/api/v1/users/me", headers=auth_headers)
     assert response.status_code == 200
     assert response.json()["email"] == "test@example.com"
+
+
+def test_expired_access_token_is_rejected(client):
+    expired = jwt.encode(
+        {"sub": "1", "exp": datetime.now(timezone.utc) - timedelta(minutes=1)},
+        "test-secret-key-for-pytest-only",
+        algorithm="HS256",
+    )
+
+    response = client.get(
+        "/api/v1/users/me",
+        headers={"Authorization": f"Bearer {expired}"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or expired token"
+
+
+def test_relative_sqlite_url_is_anchored_to_backend_directory():
+    database_url = _resolve_database_url("sqlite:///app.db")
+
+    assert database_url.database == str((BACKEND_DIR / "app.db").resolve())
 
 
 def test_frontend_cors_preflight(client):
@@ -127,14 +151,13 @@ def test_ocr_missing_tesseract_returns_actionable_error(client, auth_headers, mo
 
     from app.routes import ocr as ocr_route
 
-    def missing_tesseract(_path):
-        raise pytesseract.TesseractNotFoundError()
+    def missing_tesseract(_path, _engine, _language):
+        raise OCRProcessingError("Tesseract is not installed or it's not in your PATH.")
 
-    monkeypatch.setattr(ocr_route, "extract_receipt_text", missing_tesseract)
+    monkeypatch.setattr(ocr_route, "extract_document_text", missing_tesseract)
     response = client.post(f"/api/v1/ocr/{upload.json()['id']}", headers=auth_headers)
     assert response.status_code == 422
     detail = response.json()["detail"].lower()
-    assert "ocr processing failed" in detail
     assert "tesseract is not installed" in detail
     assert client.delete(f"/api/v1/receipts/{upload.json()['id']}", headers=auth_headers).status_code == 204
 

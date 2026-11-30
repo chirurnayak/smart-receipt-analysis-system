@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import AuthPanel from './components/AuthPanel'
+import ReceiptReview from './components/ReceiptReview'
 import TransactionEditor from './components/TransactionEditor'
 import {
+  AUTH_EXPIRED_EVENT,
   ACCESS_TOKEN_KEY,
+  hasValidStoredToken,
 } from './services/api'
 import {
   createTransaction,
   deleteReceipt,
   deleteTransaction,
   downloadReceipt,
+  downloadReceiptExcels,
+  downloadReceiptPdfs,
   downloadReport,
   getAnalyticsSummary,
   getCurrentUser,
@@ -18,12 +23,10 @@ import {
   getPaymentMethods,
   listReceipts,
   listTransactions,
-  scanReceipt,
   updateTransaction,
   uploadReceipt,
   type AnalyticsSummary,
   type CollectionSummary,
-  type OcrResult,
   type PaymentMethodSummary,
   type Receipt,
   type Transaction,
@@ -59,14 +62,14 @@ function emptyTransaction(receiptId: number | null = null): TransactionPayload {
 
 function App() {
   const [user, setUser] = useState<User | null>(null)
-  const [authChecking, setAuthChecking] = useState(() => Boolean(localStorage.getItem(ACCESS_TOKEN_KEY)))
+  const [authChecking, setAuthChecking] = useState(() => hasValidStoredToken())
   const [receipts, setReceipts] = useState<Receipt[]>([])
   const [transactions, setTransactions] = useState<Transaction[]>([])
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null)
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodSummary[]>([])
   const [dailyCollections, setDailyCollections] = useState<CollectionSummary[]>([])
   const [monthlyCollections, setMonthlyCollections] = useState<CollectionSummary[]>([])
-  const [activePage, setActivePage] = useState('Dashboard')
+  const [activePage, setActivePage] = useState(() => sessionStorage.getItem('receiptiq_active_page') || 'Dashboard')
   const [payerSearch, setPayerSearch] = useState('')
   const [transactionIdSearch, setTransactionIdSearch] = useState('')
   const [paymentMethodFilter, setPaymentMethodFilter] = useState('')
@@ -77,14 +80,41 @@ function App() {
   const [threshold, setThreshold] = useState('')
   const [page, setPage] = useState(1)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [selectedReceiptForReview, setSelectedReceiptForReview] = useState<number | null>(() => {
+    const saved = sessionStorage.getItem('receiptiq_review_receipt_id')
+    const parsed = saved ? Number(saved) : NaN
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  })
+  const [selectedReceiptIds, setSelectedReceiptIds] = useState<number[]>([])
+  const [includeRawPdfText, setIncludeRawPdfText] = useState(false)
   const [draft, setDraft] = useState<TransactionPayload | null>(null)
   const [editingTransactionId, setEditingTransactionId] = useState<number | null>(null)
-  const [ocrResult, setOcrResult] = useState<OcrResult | null>(null)
   const [error, setError] = useState('')
   const [dataLoading, setDataLoading] = useState(false)
   const [actionLoading, setActionLoading] = useState('')
   const [formLoading, setFormLoading] = useState(false)
   const [refreshVersion, setRefreshVersion] = useState(0)
+
+  useEffect(() => {
+    function handleAuthExpired() {
+      localStorage.removeItem(ACCESS_TOKEN_KEY)
+      setUser(null)
+      setReceipts([])
+      setTransactions([])
+      setSummary(null)
+      setPaymentMethods([])
+      setDailyCollections([])
+      setMonthlyCollections([])
+      setSelectedReceiptForReview(null)
+      setSelectedReceiptIds([])
+      setDraft(null)
+      setEditingTransactionId(null)
+      setError('Your session expired. Please sign in again.')
+    }
+
+    window.addEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
+  }, [])
 
   const transactionFilters = useMemo<TransactionFilters>(() => ({
     payer_name: payerSearch.trim() || undefined,
@@ -99,16 +129,32 @@ function App() {
   }), [payerSearch, transactionIdSearch, dateFrom, dateTo, amountMin, amountMax, paymentMethodFilter, page])
 
   useEffect(() => {
-    const token = localStorage.getItem(ACCESS_TOKEN_KEY)
-    if (!token) return
+    sessionStorage.setItem('receiptiq_active_page', activePage)
+  }, [activePage])
+
+  useEffect(() => {
+    if (selectedReceiptForReview !== null) {
+      sessionStorage.setItem('receiptiq_review_receipt_id', String(selectedReceiptForReview))
+    } else {
+      sessionStorage.removeItem('receiptiq_review_receipt_id')
+    }
+  }, [selectedReceiptForReview])
+
+  useEffect(() => {
+    if (!hasValidStoredToken()) {
+      setAuthChecking(false)
+      return
+    }
 
     let active = true
     getCurrentUser()
       .then(currentUser => {
         if (active) setUser(currentUser)
       })
-      .catch(() => {
-        localStorage.removeItem(ACCESS_TOKEN_KEY)
+      .catch(requestError => {
+        if (active) {
+          setError(getErrorMessage(requestError, 'Could not verify your saved session. Please sign in.'))
+        }
       })
       .finally(() => {
         if (active) setAuthChecking(false)
@@ -191,13 +237,13 @@ function App() {
     { name: 'Dashboard', icon: '▦' },
     { name: 'Upload Receipt', icon: '⇧' },
     { name: 'All Receipts', icon: '▤' },
+    { name: 'OCR Review', icon: '⌕' },
     { name: 'Analytics', icon: '◫' },
     { name: 'Reports', icon: '▧' },
   ]
 
   function openTransactionForm(receiptId: number | null = null) {
     setEditingTransactionId(null)
-    setOcrResult(null)
     setDraft(emptyTransaction(receiptId))
     setError('')
   }
@@ -205,7 +251,6 @@ function App() {
   function closeTransactionForm() {
     setDraft(null)
     setEditingTransactionId(null)
-    setOcrResult(null)
     setError('')
   }
 
@@ -219,32 +264,10 @@ function App() {
     try {
       const receipt = await uploadReceipt(selectedFile)
       setSelectedFile(null)
-      setActivePage('All Receipts')
+      closeTransactionForm()
+      setSelectedReceiptForReview(receipt.id)
+      setActivePage('OCR Review')
       setRefreshVersion(value => value + 1)
-      try {
-        const result = await scanReceipt(receipt.id)
-        setOcrResult(result)
-        setDraft({
-          receipt_id: receipt.id,
-          payer_name: result.payer_name.value,
-          transaction_id: result.transaction_id.value,
-          amount: result.amount.value || '',
-          transaction_date: result.transaction_date.value
-            ? `${result.transaction_date.value.slice(0, 10)}T00:00`
-            : '',
-          payment_method: result.payment_method.value,
-          reference_number: result.reference_number.value,
-        })
-        setEditingTransactionId(null)
-        if (result.processing_status !== 'processed') {
-          setError(result.message || 'OCR did not find readable text. Enter the transaction details manually.')
-        }
-      } catch (ocrError) {
-        setOcrResult(null)
-        setDraft(emptyTransaction(receipt.id))
-        setEditingTransactionId(null)
-        setError(`Receipt uploaded, but OCR failed: ${getErrorMessage(ocrError, 'Enter the transaction details manually.')}`)
-      }
     } catch (uploadError) {
       setError(getErrorMessage(uploadError, 'Receipt upload failed.'))
     } finally {
@@ -252,35 +275,22 @@ function App() {
     }
   }
 
-  async function handleScan(receipt: Receipt) {
-    setActionLoading(`ocr-${receipt.id}`)
-    setError('')
-    try {
-      const result = await scanReceipt(receipt.id)
-      setOcrResult(result)
-      setDraft({
-        receipt_id: receipt.id,
-        payer_name: result.payer_name.value,
-        transaction_id: result.transaction_id.value,
-        amount: result.amount.value || '',
-        transaction_date: result.transaction_date.value
-          ? `${result.transaction_date.value.slice(0, 10)}T00:00`
-          : '',
-        payment_method: result.payment_method.value,
-        reference_number: result.reference_number.value,
-      })
-      setEditingTransactionId(null)
-      if (result.processing_status !== 'processed') {
-        setError(result.message || 'OCR did not find readable text. Correct or enter the fields before saving.')
-      }
-    } catch (scanError) {
-      setError(getErrorMessage(scanError, 'OCR processing failed.'))
-      setOcrResult(null)
-      setDraft(emptyTransaction(receipt.id))
-      setEditingTransactionId(null)
-    } finally {
-      setActionLoading('')
-    }
+  function openReceiptReview(receiptId: number) {
+    setSelectedReceiptForReview(receiptId)
+    setActivePage('OCR Review')
+    closeTransactionForm()
+  }
+
+  function updateReceiptSelection(receiptId: number, selected: boolean) {
+    setSelectedReceiptIds(current => selected
+      ? [...new Set([...current, receiptId])]
+      : current.filter(id => id !== receiptId))
+  }
+
+  function updateVisibleReceiptSelection(selected: boolean) {
+    setSelectedReceiptIds(current => selected
+      ? [...new Set([...current, ...filteredReceipts.map(receipt => receipt.id)])]
+      : current.filter(id => !filteredReceipts.some(receipt => receipt.id === id)))
   }
 
   async function handleSaveTransaction(event: FormEvent<HTMLFormElement>) {
@@ -314,7 +324,6 @@ function App() {
 
   function handleEditTransaction(transaction: Transaction) {
     setEditingTransactionId(transaction.id)
-    setOcrResult(null)
     setDraft({
       receipt_id: transaction.receipt_id,
       payer_name: transaction.payer_name,
@@ -347,6 +356,7 @@ function App() {
     setError('')
     try {
       await deleteReceipt(receipt.id)
+      setSelectedReceiptIds(current => current.filter(id => id !== receipt.id))
       setRefreshVersion(value => value + 1)
     } catch (deleteError) {
       setError(getErrorMessage(deleteError, 'Could not delete this receipt. It may still be linked to transactions.'))
@@ -387,20 +397,62 @@ function App() {
     }
   }
 
+  async function handleExportReceiptPdfs() {
+    if (selectedReceiptIds.length === 0) return
+    setActionLoading('export-receipts-pdf')
+    setError('')
+    try {
+      await downloadReceiptPdfs(selectedReceiptIds, includeRawPdfText)
+    } catch (exportError) {
+      setError(getErrorMessage(exportError, 'Could not export the selected receipt documents.'))
+    } finally {
+      setActionLoading('')
+    }
+  }
+
+  async function handleExportReceiptExcels() {
+    if (selectedReceiptIds.length === 0) return
+    setActionLoading('export-receipts-excel')
+    setError('')
+    try {
+      await downloadReceiptExcels(selectedReceiptIds, includeRawPdfText)
+    } catch (exportError) {
+      setError(getErrorMessage(exportError, 'Could not export the selected receipts as Excel.'))
+    } finally {
+      setActionLoading('')
+    }
+  }
+
   function signOut() {
     localStorage.removeItem(ACCESS_TOKEN_KEY)
     setUser(null)
     setReceipts([])
     setTransactions([])
+    setSelectedReceiptForReview(null)
+    setSelectedReceiptIds([])
     setSummary(null)
+    setPaymentMethods([])
+    setDailyCollections([])
+    setMonthlyCollections([])
+    setError('')
     closeTransactionForm()
+  }
+
+  function handleAuthenticated(authenticatedUser: User) {
+    setError('')
+    setUser(authenticatedUser)
   }
 
   if (authChecking) {
     return <main className="auth-screen"><p>Checking your session…</p></main>
   }
   if (!user) {
-    return <AuthPanel onAuthenticated={setUser} />
+    return (
+      <>
+        {error && <div className="app-alert" role="alert">{error}</div>}
+        <AuthPanel onAuthenticated={handleAuthenticated} />
+      </>
+    )
   }
 
   const pageTitle = activePage === 'Dashboard' ? 'Dashboard' : activePage
@@ -493,7 +545,7 @@ function App() {
               receipts={receipts}
               loading={formLoading}
               error={error}
-              ocrResult={ocrResult}
+              ocrResult={null}
               onChange={setDraft}
               onSave={handleSaveTransaction}
               onCancel={closeTransactionForm}
@@ -529,11 +581,19 @@ function App() {
               <div className="upload-actions">
                 <button className="secondary-button" onClick={() => setSelectedFile(null)} disabled={actionLoading === 'upload'}>Clear</button>
                 <button className="primary-button" onClick={handleUpload} disabled={actionLoading === 'upload'}>
-                  {actionLoading === 'upload' ? 'Uploading and scanning…' : 'Upload and scan →'}
+                  {actionLoading === 'upload' ? 'Uploading…' : 'Upload and review →'}
                 </button>
               </div>
-              <p className="notice">OCR values are suggestions. Review and correct them before saving a transaction.</p>
+              <p className="notice">After upload, run OCR in the review workspace, correct extracted values, and save them before exporting.</p>
             </section>
+          ) : activePage === 'OCR Review' ? (
+            <ReceiptReview
+              key={selectedReceiptForReview ?? 'new-receipt'}
+              receipts={receipts}
+              initialReceiptId={selectedReceiptForReview}
+              onReceiptSelected={setSelectedReceiptForReview}
+              onSaved={() => setRefreshVersion(value => value + 1)}
+            />
           ) : activePage === 'Reports' ? (
             <section className="panel report-panel">
               <div className="section-heading">
@@ -720,10 +780,30 @@ function App() {
                     </>
                   )}
                   {isReceiptPage && (
-                    <button className="secondary-button" onClick={() => {
-                      setPayerSearch('')
-                      setPage(1)
-                    }}>Clear search</button>
+                    <>
+                      <button className="secondary-button" onClick={() => {
+                        setPayerSearch('')
+                        setPage(1)
+                      }}>Clear search</button>
+                      <label className="export-raw-toggle">
+                        <input type="checkbox" checked={includeRawPdfText} onChange={event => setIncludeRawPdfText(event.target.checked)} />
+                        Include OCR text
+                      </label>
+                      <button
+                        className="secondary-button"
+                        onClick={handleExportReceiptExcels}
+                        disabled={selectedReceiptIds.length === 0 || actionLoading !== ''}
+                      >
+                        {actionLoading === 'export-receipts-excel' ? 'Generating Excel…' : `Export ${selectedReceiptIds.length || ''} selected Excel`}
+                      </button>
+                      <button
+                        className="primary-button"
+                        onClick={handleExportReceiptPdfs}
+                        disabled={selectedReceiptIds.length === 0 || actionLoading !== ''}
+                      >
+                        {actionLoading === 'export-receipts-pdf' ? 'Generating PDF…' : `Export ${selectedReceiptIds.length || ''} selected PDF`}
+                      </button>
+                    </>
                   )}
                 </div>
 
@@ -731,6 +811,16 @@ function App() {
                   <table>
                     <thead>
                       <tr>
+                        {isReceiptPage && (
+                          <th>
+                            <input
+                              type="checkbox"
+                              aria-label="Select all visible receipts for PDF export"
+                              checked={filteredReceipts.length > 0 && filteredReceipts.every(receipt => selectedReceiptIds.includes(receipt.id))}
+                              onChange={event => updateVisibleReceiptSelection(event.target.checked)}
+                            />
+                          </th>
+                        )}
                         <th>{isReceiptPage ? 'RECEIPT NAME' : 'PAYER NAME'}</th>
                         <th>{isReceiptPage ? 'FILE' : 'TRANSACTION ID'}</th>
                         <th>{isReceiptPage ? 'UPLOADED' : 'DATE'}</th>
@@ -744,9 +834,17 @@ function App() {
                     <tbody>
                       {isReceiptPage ? filteredReceipts.map(receipt => {
                         const processed = receipt.processing_status === 'processed'
-                        const busy = actionLoading === `ocr-${receipt.id}` || actionLoading === `delete-receipt-${receipt.id}` || actionLoading === `download-${receipt.id}`
+                        const busy = actionLoading === `delete-receipt-${receipt.id}` || actionLoading === `download-${receipt.id}`
                         return (
                           <tr key={`receipt-${receipt.id}`}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${receipt.original_filename} for PDF export`}
+                                checked={selectedReceiptIds.includes(receipt.id)}
+                                onChange={event => updateReceiptSelection(receipt.id, event.target.checked)}
+                              />
+                            </td>
                             <td><div className="receipt-name"><span className="receipt-icon">▤</span><strong>{receipt.original_filename}</strong></div></td>
                             <td>Receipt file</td>
                             <td>{new Date(receipt.upload_date).toLocaleDateString('en-IN')}</td>
@@ -754,7 +852,7 @@ function App() {
                             <td><span className={`status-badge ${processed ? 'verified' : 'pending'}`}><span />{receipt.processing_status}</span></td>
                             <td>{processed ? 'Available' : 'Not scanned'}</td>
                             <td className="row-actions">
-                              <button className="text-button" disabled={busy} onClick={() => handleScan(receipt)}>Scan OCR</button>
+                              <button className="text-button" disabled={busy} onClick={() => openReceiptReview(receipt.id)}>Review / OCR</button>
                               <button className="text-button" disabled={busy} onClick={() => openTransactionForm(receipt.id)}>Add payment</button>
                               <button className="text-button" disabled={busy} onClick={() => handleDownloadReceipt(receipt)}>Download</button>
                               <button className="text-button danger-text" disabled={busy} onClick={() => handleDeleteReceipt(receipt)}>Delete</button>

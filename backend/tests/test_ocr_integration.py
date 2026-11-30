@@ -1,0 +1,695 @@
+import base64
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+
+from app.services import ocr_service
+from app.services.extraction_service import extract_configured_fields, extract_line_items
+from app.services import gemini_service
+from app.services.gemini_service import GeminiProcessingError, normalize_response
+from app.services.ocr_service import OCRTextResult
+
+
+def test_custom_fields_ambiguous_values_and_multiple_items():
+    definitions = [
+        {"key": "invoice_code", "label": "Invoice code", "enabled": True},
+        {"key": "total_amount", "label": "Total amount", "enabled": True},
+        {"key": "missing_field", "label": "Missing field", "enabled": True},
+    ]
+    text = (
+        "Invoice code: INV-42\n"
+        "Total: 10.00\n"
+        "Total: 20.00\n"
+        "Tea 2 x 10.00 20.00\n"
+        "Coffee 1 x 20.00 20.00\n"
+        "Grand total: 40.00\n"
+        "Grand total: 50.00"
+    )
+
+    fields = extract_configured_fields(text, definitions)
+    assert fields[0]["value"] == "INV-42"
+    assert fields[1]["value"] is None
+    assert fields[1]["confidence"] == "review"
+    assert fields[2]["confidence"] == "not_found"
+
+    renamed_total = extract_configured_fields(
+        "Invoice total: 40.00",
+        [{"key": "total_amount", "label": "Invoice total", "enabled": True}],
+    )
+    assert renamed_total[0]["value"] == "40.00"
+
+    items = extract_line_items(text)
+    assert [(item["description"], item["quantity"], item["total"]) for item in items] == [
+        ("Tea", "2", "20.00"),
+        ("Coffee", "1", "20.00"),
+    ]
+
+
+def test_description_price_table_populates_selected_fields_without_inventing_values():
+    text = (
+        "Description | Price\n"
+        "Lorem | 1.1\n"
+        "Ipsum | 2.2\n"
+        "Dolor sit amet | 3.3\n"
+        "Consectetur | 4.4\n"
+        "Adipisicing elit | 5.5\n"
+        "Total 16.5\n"
+        "Cash 20.0\n"
+        "Change 3.5"
+    )
+    definitions = [
+        {"key": "product_name", "label": "Product / Item name", "enabled": True},
+        {"key": "unit_price", "label": "Unit price", "data_type": "currency", "enabled": True},
+        {"key": "total_amount", "label": "Total", "data_type": "currency", "enabled": True},
+        {"key": "cash_amount", "label": "Cash", "data_type": "currency", "enabled": True},
+        {"key": "change_amount", "label": "Change", "data_type": "currency", "enabled": True},
+        {"key": "custom_code", "label": "Receipt code", "enabled": True},
+        {"key": "disabled_field", "label": "Unused", "enabled": False},
+    ]
+
+    items = extract_line_items(text)
+    fields = extract_configured_fields(text, definitions, line_items=items)
+    by_key = {field["key"]: field for field in fields}
+
+    assert [item["description"] for item in items] == [
+        "Lorem",
+        "Ipsum",
+        "Dolor sit amet",
+        "Consectetur",
+        "Adipisicing elit",
+    ]
+    assert [item["unit_price"] for item in items] == ["1.10", "2.20", "3.30", "4.40", "5.50"]
+    assert all(item["quantity"] is None and item["total"] is None for item in items)
+    assert by_key["product_name"]["value"] == "Lorem; Ipsum; Dolor sit amet; Consectetur; Adipisicing elit"
+    assert by_key["product_name"]["confidence"] == "review"
+    assert by_key["unit_price"]["value"] is None
+    assert by_key["unit_price"]["confidence"] == "review"
+    assert by_key["total_amount"]["value"] == "16.50"
+    assert by_key["cash_amount"]["value"] == "20.00"
+    assert by_key["change_amount"]["value"] == "3.50"
+    assert by_key["custom_code"]["confidence"] == "not_found"
+    assert "disabled_field" not in by_key
+
+    noisy_header_items = extract_line_items(
+        "Descripti0n | Pr1ce\n"
+        "Gadget | 1.O5"
+    )
+    assert noisy_header_items[0]["description"] == "Gadget"
+    assert noisy_header_items[0]["unit_price"] == "1.05"
+    assert noisy_header_items[0]["quantity"] is None
+
+
+def test_second_receipt_table_layout_with_quantity_rate_and_total():
+    text = (
+        "Item      Qty      Unit Price      Total\n"
+        "Pen       2        1.25            2.50\n"
+        "Notebook  1        4.00            4.00\n"
+        "Total 6.50"
+    )
+
+    items = extract_line_items(text)
+    fields = extract_configured_fields(
+        text,
+        [
+            {"key": "total_amount", "label": "Total amount", "data_type": "currency", "enabled": True},
+            {"key": "cash_amount", "label": "Cash", "data_type": "currency", "enabled": True},
+            {"key": "change_amount", "label": "Change", "data_type": "currency", "enabled": True},
+        ],
+        line_items=items,
+    )
+
+    assert [(item["description"], item["quantity"], item["unit_price"], item["total"]) for item in items] == [
+        ("Pen", "2", "1.25", "2.50"),
+        ("Notebook", "1", "4.00", "4.00"),
+    ]
+    assert fields[0]["value"] == "6.50"
+    assert fields[1]["confidence"] == "not_found"
+    assert fields[2]["confidence"] == "not_found"
+
+
+def test_gemini_response_maps_selected_custom_fields_and_leaves_missing_values_empty():
+    definitions = [
+        {
+            "key": "supplier_ref",
+            "label": "Supplier reference",
+            "description": "Reference shown near the invoice header",
+            "synonyms": ["invoice code", "supplier number"],
+            "enabled": True,
+        },
+        {"key": "custom_note", "label": "Custom note", "enabled": True},
+        {"key": "disabled", "label": "Disabled", "enabled": False},
+    ]
+    response = normalize_response(
+        (
+            '{"raw_text":"Supplier ref: S-42\\nTea 2 x 3.00",'
+            '"fields":[{"key":"supplier_ref","value":"S-42","confidence":"high"}],'
+            '"items":[{"description":"Tea","category":null,"quantity":"2",'
+            '"unit_price":"3.00","total":null,"confidence":"review"}]}'
+        ),
+        definitions,
+    )
+
+    assert response["raw_text"] == "Supplier ref: S-42\nTea 2 x 3.00"
+    assert response["fields"] == [
+        {"key": "supplier_ref", "label": "Supplier reference", "section": "transaction_information", "value": "S-42", "confidence": "high"},
+        {"key": "custom_note", "label": "Custom note", "section": "additional_information", "value": None, "confidence": "not_found"},
+    ]
+    assert response["items"] == [
+        {
+            "description": "Tea",
+            "category": None,
+            "quantity": "2",
+            "unit_price": "3.00",
+            "total": None,
+            "confidence": "review",
+        }
+    ]
+
+
+def test_gemini_response_preserves_unfamiliar_fields_and_rejects_duplicate_selected_keys():
+    definitions = [{"key": "invoice_code", "label": "Invoice code", "enabled": True}]
+    extra_field = (
+        '{"raw_text":"text","fields":[{"key":"other","label":"Other","section":"other_extracted_information","value":"x","confidence":"high"}],"items":[]}'
+    )
+    normalized = normalize_response(extra_field, definitions)
+    assert any(f["key"] == "other" and f["value"] == "x" for f in normalized["fields"])
+
+    duplicate_field = (
+        '{"raw_text":"text","fields":['
+        '{"key":"invoice_code","value":"x","confidence":"high"},'
+        '{"key":"invoice_code","value":"y","confidence":"high"}],"items":[]}'
+    )
+
+    for response_text in (duplicate_field, "not json"):
+        try:
+            normalize_response(response_text, definitions)
+        except GeminiProcessingError as exc:
+            assert exc.category == "invalid_response"
+        else:
+            raise AssertionError("Invalid Gemini output should trigger local fallback")
+
+
+def test_gemini_request_sends_original_pdf_and_configured_field_metadata(tmp_path, monkeypatch):
+    from google import genai
+
+    pdf_path = tmp_path / "receipt.pdf"
+    pdf_bytes = b"%PDF-1.4 original document"
+    pdf_path.write_bytes(pdf_bytes)
+    captured = {}
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(text='{"raw_text":"Receipt","fields":[],"items":[]}')
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+            self.models = FakeModels()
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    prompt = gemini_service._prompt(
+        [
+            {
+                "key": "supplier_ref",
+                "label": "Supplier reference",
+                "description": "Code at the top of the invoice",
+                "synonyms": ["invoice code"],
+                "enabled": True,
+            }
+        ],
+        "invoice",
+    )
+
+    gemini_service._generate_content(pdf_path, prompt, "test-key-not-a-secret")
+
+    document_part, prompt_part = captured["contents"]
+    assert document_part.inline_data.data == pdf_bytes
+    assert document_part.inline_data.mime_type == "application/pdf"
+    assert "invoice code" in prompt_part
+    assert captured["model"] == gemini_service.MODEL_ID
+    assert captured["client"]["api_key"] == "test-key-not-a-secret"
+    assert captured["config"].response_mime_type == "application/json"
+
+
+def test_gemini_interactions_timeout_uses_local_fallback_category(tmp_path, monkeypatch):
+    from google import genai
+    import httpx
+
+    image_path = tmp_path / "receipt.png"
+    image_path.write_bytes(b"image")
+
+    class FakeModels:
+        def generate_content(self, **_kwargs):
+            raise httpx.ReadTimeout("timed out")
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    try:
+        gemini_service._generate_content(image_path, "prompt", "test-key-not-a-secret")
+    except GeminiProcessingError as exc:
+        assert exc.category == "timeout"
+    else:
+        raise AssertionError("Gemini client-side timeouts must use the timeout fallback")
+
+
+def test_gemini_api_key_is_read_only_from_backend_env_file(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "environment-value-must-not-be-read")
+    monkeypatch.setattr(gemini_service, "dotenv_values", lambda _path: {})
+
+    assert gemini_service._api_key() is None
+
+
+def test_gemini_scan_requires_explicit_consent(client, auth_headers, monkeypatch):
+    from app.routes import ocr as ocr_route
+
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_with_gemini",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("Gemini must not be called")),
+    )
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("consent.png", b"receipt", "image/png")},
+    )
+
+    response = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"engine": "gemini"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    assert "Explicit consent" in response.json()["detail"]
+
+
+def test_gemini_api_failure_uses_local_ocr_fallback(client, auth_headers, monkeypatch):
+    from app.routes import ocr as ocr_route
+
+    def fail_gemini(*_args):
+        raise GeminiProcessingError("rate_limited")
+
+    monkeypatch.setattr(ocr_route, "extract_with_gemini", fail_gemini)
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_local_fallback",
+        lambda *_args, **_kwargs: OCRTextResult(
+            "Grand total: 4.00",
+            "tesseract",
+            [],
+            1,
+        ),
+    )
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("fallback.png", b"receipt", "image/png")},
+    )
+
+    response = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"engine": "gemini", "consent": "true"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["engine"] == "tesseract"
+    assert result["extracted_text"] == "Grand total: 4.00"
+    assert result["amount"]["value"] == "4.00"
+    assert any("quota or rate limit" in warning for warning in result["warnings"])
+
+
+def test_empty_gemini_response_is_invalid_and_does_not_count_as_extraction():
+    definitions = [{"key": "receipt_code", "label": "Receipt code", "enabled": True}]
+
+    try:
+        normalize_response(
+            '{"raw_text":"","fields":[{"key":"receipt_code","value":null,'
+            '"confidence":"not_found"}],"items":[]}',
+            definitions,
+        )
+    except GeminiProcessingError as exc:
+        assert exc.category == "invalid_response"
+    else:
+        raise AssertionError("An empty Gemini response must trigger local fallback")
+
+
+def test_gemini_scan_persists_custom_fields_and_items_for_refresh(client, auth_headers, monkeypatch):
+    from app.routes import ocr as ocr_route
+
+    template = client.post(
+        "/api/v1/ocr/templates",
+        headers=auth_headers,
+        json={
+            "name": "Gemini round-trip",
+            "document_type": "receipt",
+            "fields": [
+                {
+                    "key": "receipt_code",
+                    "label": "Receipt code",
+                    "description": "Code printed on this receipt",
+                    "synonyms": ["reference"],
+                    "enabled": True,
+                }
+            ],
+        },
+    )
+    assert template.status_code == 201
+    expected = {
+        "raw_text": "Receipt code: R-17\nCoffee 2 x 3.50 7.00",
+        "fields": [
+            {
+                "key": "receipt_code",
+                "label": "Receipt code",
+                "section": "transaction_information",
+                "value": "R-17",
+                "confidence": "high",
+            }
+        ],
+        "items": [
+            {
+                "description": "Coffee",
+                "category": None,
+                "quantity": "2",
+                "unit_price": "3.50",
+                "total": "7.00",
+                "confidence": "review",
+            }
+        ],
+    }
+    monkeypatch.setattr(ocr_route, "extract_with_gemini", lambda *_args: expected)
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("gemini-round-trip.png", b"receipt", "image/png")},
+    )
+    receipt_id = uploaded.json()["id"]
+
+    scanned = client.post(
+        f"/api/v1/ocr/{receipt_id}",
+        params={
+            "engine": "gemini",
+            "language": "eng",
+            "template_id": template.json()["id"],
+            "consent": "true",
+        },
+        headers=auth_headers,
+    )
+    assert scanned.status_code == 200
+    assert scanned.json()["processing_status"] == "processed"
+
+    refreshed = client.get(
+        f"/api/v1/ocr/{receipt_id}/extraction",
+        headers=auth_headers,
+    )
+    repeated_refresh = client.get(
+        f"/api/v1/ocr/{receipt_id}/extraction",
+        headers=auth_headers,
+    )
+
+    assert refreshed.status_code == 200
+    assert refreshed.json()["receipt_id"] == receipt_id
+    assert refreshed.json()["engine"] == "gemini"
+    assert refreshed.json()["extracted_text"] == expected["raw_text"]
+    assert refreshed.json()["fields"] == expected["fields"]
+    assert refreshed.json()["items"] == expected["items"]
+    assert repeated_refresh.json() == refreshed.json()
+
+
+def test_image_ocr_preprocesses_and_returns_text(tmp_path, monkeypatch):
+    image = np.full((40, 100, 3), 255, dtype=np.uint8)
+    image[10:30, 10:90] = 0
+    image_path = tmp_path / "receipt.png"
+    assert ocr_service.cv2.imwrite(str(image_path), image)
+    captured = {}
+
+    def recognize(prepared, _language):
+        captured["image"] = prepared
+        return "Printed receipt", []
+
+    monkeypatch.setattr(ocr_service, "_tesseract_text", recognize)
+    result = ocr_service.extract_document_text(image_path, "tesseract", "eng")
+
+    assert result.raw_text == "Printed receipt"
+    assert result.page_count == 1
+    assert ocr_service.preprocess_image(captured["image"]).ndim == 2
+    assert set(np.unique(captured["image"])) <= {0, 255}
+
+
+def test_pdf_ocr_processes_every_page(tmp_path, monkeypatch):
+    pdf_path = tmp_path / "multipage.pdf"
+    pdf_path.write_bytes(b"mock-pdf")
+
+    def render_page(_path, first_page, **_kwargs):
+        return [Image.new("RGB", (20, 20), color=(first_page, first_page, first_page))]
+
+    pdf2image = SimpleNamespace(
+        pdfinfo_from_path=lambda *_args, **_kwargs: {"Pages": 2},
+        convert_from_path=render_page,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "pdf2image", pdf2image)
+    monkeypatch.setattr(
+        ocr_service,
+        "_run_page",
+        lambda page, _engine, _language: (f"Page {int(page[0, 0, 0])}", "tesseract", []),
+    )
+
+    result = ocr_service.extract_document_text(pdf_path, "tesseract", "eng")
+
+    assert result.page_count == 2
+    assert result.raw_text == "--- Page 1 ---\nPage 1\n\n--- Page 2 ---\nPage 2"
+
+
+def test_handwritten_english_gemini_fallback_uses_trocr_after_printed_engines(tmp_path, monkeypatch):
+    calls = []
+
+    def recognize(_path, engine, language):
+        calls.append((engine, language))
+        if engine == "paddle":
+            return OCRTextResult("Printed-engine result", "tesseract", [], 1)
+        return OCRTextResult("Handwritten result", "trocr", [], 1)
+
+    monkeypatch.setattr(ocr_service, "extract_document_text", recognize)
+
+    result = ocr_service.extract_local_fallback(
+        tmp_path / "note.png",
+        "eng",
+        handwritten=True,
+    )
+
+    assert calls == [("paddle", "eng"), ("trocr", "eng")]
+    assert result.raw_text == "Handwritten result"
+    assert result.engine == "trocr"
+    assert any("TrOCR" in warning for warning in result.warnings)
+
+
+def test_real_multipage_pdf_converts_with_configured_poppler(tmp_path):
+    from reportlab.pdfgen import canvas
+
+    pdf_path = tmp_path / "real-multipage.pdf"
+    pdf = canvas.Canvas(str(pdf_path), pagesize=(300, 240))
+    pdf.drawString(40, 180, "Poppler conversion page one")
+    pdf.showPage()
+    pdf.drawString(40, 180, "Poppler conversion page two")
+    pdf.showPage()
+    pdf.save()
+
+    pages, is_pdf, page_count = ocr_service._document_pages(pdf_path)
+    rendered_pages = list(pages)
+
+    assert is_pdf is True
+    assert page_count == 2
+    assert len(rendered_pages) == 2
+    assert all(page.ndim == 3 and page.shape[2] == 3 for page in rendered_pages)
+    assert all(np.any(page < 255) for page in rendered_pages)
+
+
+def test_template_review_corrections_pdf_and_user_isolation(client, auth_headers, monkeypatch):
+    from app.routes import ocr as ocr_route
+
+    template = client.post(
+        "/api/v1/ocr/templates",
+        headers=auth_headers,
+        json={
+            "name": "Invoices",
+            "document_type": "invoice",
+            "fields": [
+                {"key": "invoice_code", "label": "Invoice code", "enabled": True},
+                {"key": "merchant_name", "label": "Merchant", "enabled": True},
+                {"key": "total_amount", "label": "Total amount", "data_type": "currency", "enabled": True},
+                {"key": "date", "label": "Date", "data_type": "date", "enabled": True},
+            ],
+        },
+    )
+    assert template.status_code == 201
+    template_id = template.json()["id"]
+
+    text = (
+        "Invoice code: INV-42\n"
+        "Store: Acme Shop\n"
+        "Grand total: 40.00\n"
+        "Date: 2026-03-15\n"
+        "Tea 2 x 10.00 20.00\n"
+        "Coffee 1 x 20.00 20.00"
+    )
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_document_text",
+        lambda *_args: OCRTextResult(text, "tesseract", [], 1),
+    )
+
+    receipt_ids = []
+    for filename in ("invoice-one.png", "invoice-two.png"):
+        uploaded = client.post(
+            "/api/v1/receipts",
+            headers=auth_headers,
+            files={"file": (filename, b"image-data", "image/png")},
+        )
+        assert uploaded.status_code == 201
+        receipt_id = uploaded.json()["id"]
+        receipt_ids.append(receipt_id)
+
+        scanned = client.post(
+            f"/api/v1/ocr/{receipt_id}",
+            params={"template_id": template_id},
+            headers=auth_headers,
+        )
+        assert scanned.status_code == 200
+        scanned_data = scanned.json()
+        assert scanned_data["fields"][0]["value"] == "INV-42"
+        assert len(scanned_data["items"]) == 2
+
+        corrected_fields = scanned_data["fields"]
+        for field in corrected_fields:
+            if field["key"] == "total_amount":
+                field.update(value="42.00", confidence="manual")
+            elif field["key"] == "date":
+                field.update(value="2026-03-15", confidence="manual")
+        corrected_items = scanned_data["items"]
+        corrected_items[0]["description"] = "Tea (corrected)"
+        saved = client.put(
+            f"/api/v1/ocr/{receipt_id}/extraction",
+            headers=auth_headers,
+            json={
+                "template_id": template_id,
+                "fields": corrected_fields,
+                "items": corrected_items,
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()["saved"] is True
+        assert saved.json()["items"][0]["description"] == "Tea (corrected)"
+
+    extraction = client.get(
+        f"/api/v1/ocr/{receipt_ids[0]}/extraction",
+        headers=auth_headers,
+    )
+    assert extraction.json()["fields"][2]["value"] == "42.00"
+    transactions = client.get("/api/v1/transactions", headers=auth_headers)
+    assert any(transaction["amount"] == "42.00" for transaction in transactions.json())
+
+    exported = client.post(
+        "/api/v1/exports/receipts/pdf",
+        headers=auth_headers,
+        json={"receipt_ids": receipt_ids, "include_raw_text": True},
+    )
+    assert exported.status_code == 200
+    assert exported.content.startswith(b"%PDF")
+
+    second_user = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Other", "email": "other@example.com", "password": "password123"},
+    )
+    assert second_user.status_code == 201
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "other@example.com", "password": "password123"},
+    )
+    other_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    assert client.get(
+        f"/api/v1/ocr/{receipt_ids[0]}/extraction",
+        headers=other_headers,
+    ).status_code == 404
+    assert client.put(
+        f"/api/v1/ocr/templates/{template_id}",
+        headers=other_headers,
+        json={"name": "stolen"},
+    ).status_code == 404
+    assert client.post(
+        "/api/v1/exports/receipts/pdf",
+        headers=other_headers,
+        json={"receipt_ids": [receipt_ids[0]]},
+    ).status_code == 404
+
+
+def test_ocr_api_returns_itemized_rows_and_raw_text_for_selected_fields(
+    client, auth_headers, monkeypatch
+):
+    from app.routes import ocr as ocr_route
+
+    template = client.post(
+        "/api/v1/ocr/templates",
+        headers=auth_headers,
+        json={
+            "name": "Simple price table",
+            "document_type": "receipt",
+            "fields": [
+                {"key": "product_name", "label": "Product / Item name", "enabled": True},
+                {"key": "unit_price", "label": "Unit price", "data_type": "currency", "enabled": True},
+                {"key": "total_amount", "label": "Total", "data_type": "currency", "enabled": True},
+                {"key": "cash_amount", "label": "Cash", "data_type": "currency", "enabled": True},
+                {"key": "change_amount", "label": "Change", "data_type": "currency", "enabled": True},
+                {"key": "custom_code", "label": "Receipt code", "enabled": True},
+            ],
+        },
+    )
+    assert template.status_code == 201
+    raw_text = (
+        "Description | Price\n"
+        "Lorem | 1.1\n"
+        "Ipsum | 2.2\n"
+        "Dolor sit amet | 3.3\n"
+        "Consectetur | 4.4\n"
+        "Adipisicing elit | 5.5\n"
+        "Total 16.5\n"
+        "Cash 20.0\n"
+        "Change 3.5"
+    )
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_document_text",
+        lambda *_args: OCRTextResult(raw_text, "tesseract", [], 1),
+    )
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("simple-table.png", b"receipt", "image/png")},
+    )
+    response = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"template_id": template.json()["id"]},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["extracted_text"] == raw_text
+    assert [item["description"] for item in result["items"]] == [
+        "Lorem",
+        "Ipsum",
+        "Dolor sit amet",
+        "Consectetur",
+        "Adipisicing elit",
+    ]
+    fields = {field["key"]: field for field in result["fields"]}
+    assert fields["product_name"]["value"] == "Lorem; Ipsum; Dolor sit amet; Consectetur; Adipisicing elit"
+    assert fields["total_amount"]["value"] == "16.50"
+    assert fields["cash_amount"]["value"] == "20.00"
+    assert fields["change_amount"]["value"] == "3.50"
+    assert fields["custom_code"]["confidence"] == "not_found"

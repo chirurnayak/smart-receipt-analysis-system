@@ -1,7 +1,8 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 
 class UserCreate(BaseModel):
@@ -72,14 +73,120 @@ class OcrField(BaseModel):
     confidence: str = "not_extracted"
 
 
+class ExtractionFieldDefinition(BaseModel):
+    key: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    label: str = Field(min_length=1, max_length=100)
+    data_type: Literal["text", "number", "currency", "date"] = "text"
+    enabled: bool = True
+    description: str = Field(default="", max_length=500)
+    synonyms: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("synonyms")
+    @classmethod
+    def unique_synonyms(cls, values: list[str]) -> list[str]:
+        unique_values = []
+        seen = set()
+        for value in values:
+            synonym = value.strip()
+            normalized = synonym.casefold()
+            if synonym and normalized not in seen:
+                unique_values.append(synonym)
+                seen.add(normalized)
+        return unique_values
+
+
+class ExtractionTemplateCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    document_type: str = Field(default="receipt", min_length=1, max_length=80)
+    fields: list[ExtractionFieldDefinition] = Field(min_length=1, max_length=40)
+
+    @model_validator(mode="after")
+    def unique_field_keys(self):
+        keys = [field.key for field in self.fields]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Field keys must be unique within a template")
+        if not any(field.enabled for field in self.fields):
+            raise ValueError("At least one extraction field must be enabled")
+        return self
+
+
+class ExtractionTemplateUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    document_type: str | None = Field(default=None, min_length=1, max_length=80)
+    fields: list[ExtractionFieldDefinition] | None = Field(default=None, min_length=1, max_length=40)
+
+    @model_validator(mode="after")
+    def unique_field_keys(self):
+        if self.fields is not None:
+            keys = [field.key for field in self.fields]
+            if len(keys) != len(set(keys)):
+                raise ValueError("Field keys must be unique within a template")
+            if not any(field.enabled for field in self.fields):
+                raise ValueError("At least one extraction field must be enabled")
+        return self
+
+
+class ExtractionTemplateOut(BaseModel):
+    id: int
+    name: str
+    document_type: str
+    fields: list[ExtractionFieldDefinition]
+    created_at: datetime
+    updated_at: datetime
+
+
+class ExtractedField(BaseModel):
+    key: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=100)
+    section: str = Field(default="other_extracted_information", max_length=64)
+    value: str | None = Field(default=None, max_length=10000)
+    confidence: Literal["high", "review", "not_found", "manual"] = "not_found"
+
+
+class ReceiptLineItemData(BaseModel):
+    description: str = Field(default="", max_length=500)
+    category: str | None = Field(default=None, max_length=255)
+    quantity: str | None = Field(default=None, max_length=80)
+    unit_price: str | None = Field(default=None, max_length=80)
+    total: str | None = Field(default=None, max_length=80)
+    confidence: Literal["high", "review", "manual"] = "review"
+
+
 class OcrResult(BaseModel):
     receipt_id: int
     processing_status: str
     extracted_text: str | None = None
-    payer_name: OcrField
-    transaction_id: OcrField
-    transaction_date: OcrField
-    amount: OcrField
-    payment_method: OcrField
-    reference_number: OcrField
+    payer_name: OcrField = Field(default_factory=OcrField)
+    transaction_id: OcrField = Field(default_factory=OcrField)
+    transaction_date: OcrField = Field(default_factory=OcrField)
+    amount: OcrField = Field(default_factory=OcrField)
+    payment_method: OcrField = Field(default_factory=OcrField)
+    reference_number: OcrField = Field(default_factory=OcrField)
+    fields: list[ExtractedField] = Field(default_factory=list)
+    items: list[ReceiptLineItemData] = Field(default_factory=list)
+    engine: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    template_id: int | None = None
+    saved: bool = False
     message: str | None = None
+
+
+class SaveReceiptExtraction(BaseModel):
+    fields: list[ExtractedField] = Field(max_length=100)
+    items: list[ReceiptLineItemData] = Field(max_length=500)
+    template_id: int | None = None
+
+
+class ReceiptPdfRequest(BaseModel):
+    receipt_ids: list[int] = Field(min_length=1, max_length=50)
+    include_raw_text: bool = False
+
+    @model_validator(mode="after")
+    def unique_receipt_ids(self):
+        if len(self.receipt_ids) != len(set(self.receipt_ids)):
+            raise ValueError("Receipt IDs must be unique")
+        return self
+
+
+class ReceiptExcelRequest(ReceiptPdfRequest):
+    pass
