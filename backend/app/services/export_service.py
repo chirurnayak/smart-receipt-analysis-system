@@ -104,17 +104,24 @@ def pdf_report(transactions: list[Transaction], date_from: datetime | None = Non
     return output
 
 
-def _receipt_font(documents: list[tuple[Receipt, ReceiptExtraction]], include_raw_text: bool) -> str:
+def _receipt_font(documents: list[tuple[Receipt, ReceiptExtraction | None]], include_raw_text: bool) -> str:
+    def _doc_texts(receipt: Receipt, extraction: ReceiptExtraction | None):
+        yield receipt.original_filename
+        yield receipt.category_name or ""
+        if extraction is None:
+            return
+        if include_raw_text:
+            yield extraction.raw_text or ""
+        for field in json.loads(extraction.fields_json):
+            yield str(field.get("label", "")) + str(field.get("value") or "")
+        for item in extraction.items:
+            yield item.description or ""
+            yield item.category or ""
+
     has_unicode = any(
         any(ord(character) > 127 for character in text)
         for receipt, extraction in documents
-        for text in (
-            receipt.original_filename,
-            receipt.category_name or "",
-            extraction.raw_text if include_raw_text else "",
-            *(str(field.get("label", "")) + str(field.get("value") or "") for field in json.loads(extraction.fields_json)),
-            *(item.description for item in extraction.items),
-        )
+        for text in _doc_texts(receipt, extraction)
     )
     if not has_unicode:
         return "Helvetica"
@@ -510,5 +517,331 @@ def receipt_documents_excel(
 
     output = BytesIO()
     workbook.save(output)
+    output.seek(0)
+    return output
+
+
+def _parse_decimal_amount(raw_value: str | None) -> Decimal | None:
+    if not raw_value:
+        return None
+    cleaned = re.sub(r"[^\d,.-]", "", str(raw_value)).replace(",", "")
+    if not cleaned or cleaned in {"-", ".", "-."}:
+        return None
+    try:
+        amount = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+    return amount if amount >= 0 else None
+
+
+def _consolidated_receipt_amount(extraction: ReceiptExtraction | None) -> tuple[Decimal | None, bool]:
+    if extraction is None:
+        return None, False
+    confirmed = _confirmed_receipt_amount(extraction)
+    if confirmed is not None:
+        return confirmed, True
+    fields = json.loads(extraction.fields_json)
+    for target_key in ("total_amount", "grand_total", "amount"):
+        for field in fields:
+            key = str(field.get("key") or "").casefold()
+            label = " ".join(str(field.get("label") or "").casefold().split())
+            if key == target_key or label == target_key.replace("_", " "):
+                parsed = _parse_decimal_amount(field.get("value"))
+                if parsed is not None and parsed > 0:
+                    return parsed, False
+    item_total = Decimal("0")
+    has_item_total = False
+    for item in extraction.items:
+        parsed = _parse_decimal_amount(item.total)
+        if parsed is not None and parsed > 0:
+            item_total += parsed
+            has_item_total = True
+    if has_item_total:
+        return item_total, False
+    return None, False
+
+
+def _receipt_category_label(receipt: Receipt, extraction: ReceiptExtraction | None) -> str:
+    if receipt.category_name:
+        return receipt.category_name
+    if extraction is not None:
+        for field in json.loads(extraction.fields_json):
+            if str(field.get("key") or "").casefold() == "category" and field.get("value"):
+                return str(field["value"]).strip()
+        item_categories = [item.category.strip() for item in extraction.items if item.category and item.category.strip()]
+        if item_categories:
+            return max(set(item_categories), key=item_categories.count)
+    return "Uncategorized"
+
+
+def _field_lookup(fields: list[dict], *keys: str) -> str:
+    key_set = {k.casefold() for k in keys}
+    for field in fields:
+        if str(field.get("key") or "").casefold() in key_set and field.get("value"):
+            return str(field["value"]).strip()
+    return ""
+
+
+def consolidated_receipt_pdf(
+    documents: list[tuple[Receipt, ReceiptExtraction | None]],
+    batch_title: str | None = None,
+    include_raw_text: bool = False,
+) -> BytesIO:
+    output = BytesIO()
+    report_title = (batch_title or "").strip() or "Consolidated Receipt Report"
+    document = SimpleDocTemplate(
+        output,
+        pagesize=A4,
+        leftMargin=36,
+        rightMargin=36,
+        topMargin=36,
+        bottomMargin=36,
+        title=report_title,
+    )
+    font_name = _receipt_font(documents, include_raw_text)
+    styles = getSampleStyleSheet()
+    styles["Title"].fontName = font_name
+    styles["Heading2"].fontName = font_name
+    styles["Normal"].fontName = font_name
+    body = ParagraphStyle(
+        "ConsolidatedBody",
+        parent=styles["Normal"],
+        fontName=font_name,
+        fontSize=9,
+        leading=12,
+        alignment=TA_LEFT,
+        wordWrap="CJK",
+    )
+    title_style = ParagraphStyle(
+        "ConsolidatedTitle",
+        parent=styles["Title"],
+        fontName=font_name,
+        fontSize=18,
+        leading=22,
+        spaceAfter=10,
+    )
+    heading_style = ParagraphStyle(
+        "ConsolidatedHeading",
+        parent=styles["Heading2"],
+        fontName=font_name,
+        fontSize=12,
+        leading=15,
+        spaceBefore=8,
+        spaceAfter=6,
+    )
+
+    processed_count = 0
+    failed_count = 0
+    combined_total = Decimal("0")
+    missing_amount_count = 0
+    category_stats: dict[str, dict[str, Decimal | int]] = {}
+    batch_rows = [[
+        Paragraph("#", body),
+        Paragraph("Receipt", body),
+        Paragraph("Merchant", body),
+        Paragraph("Category", body),
+        Paragraph("Status", body),
+        Paragraph("Total", body),
+    ]]
+
+    for idx, (receipt, extraction) in enumerate(documents, start=1):
+        is_processed = receipt.processing_status == "processed" and extraction is not None
+        if is_processed:
+            processed_count += 1
+        else:
+            failed_count += 1
+        amount, _is_confirmed = _consolidated_receipt_amount(extraction)
+        if amount is not None:
+            combined_total += amount
+        else:
+            missing_amount_count += 1
+
+        category_label = _receipt_category_label(receipt, extraction)
+        bucket = category_stats.setdefault(
+            category_label,
+            {"count": 0, "processed": 0, "total": Decimal("0")},
+        )
+        bucket["count"] = int(bucket["count"]) + 1
+        if is_processed:
+            bucket["processed"] = int(bucket["processed"]) + 1
+        if amount is not None:
+            bucket["total"] = Decimal(bucket["total"]) + amount
+
+        fields = _normalized_fields(extraction) if extraction is not None else []
+        merchant = _field_lookup(fields, "merchant_name", "payer_name") or "—"
+        status_label = f"{receipt.processing_status}" + (f" ({extraction.engine})" if extraction else "")
+        batch_rows.append([
+            Paragraph(str(idx), body),
+            Paragraph(escape(receipt.original_filename), body),
+            Paragraph(escape(merchant), body),
+            Paragraph(escape(category_label), body),
+            Paragraph(escape(status_label), body),
+            Paragraph(f"{amount:.2f}" if amount is not None else "—", body),
+        ])
+
+    story = [
+        Paragraph(escape(report_title), title_style),
+        Paragraph(f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}", body),
+        Paragraph(
+            f"Total receipts: {len(documents)} · Processed: {processed_count} · "
+            f"Failed / incomplete: {failed_count}",
+            body,
+        ),
+        Paragraph(
+            f"Combined expenditure: {combined_total:.2f}"
+            + (f" ({missing_amount_count} receipt(s) without parsed total)" if missing_amount_count else ""),
+            body,
+        ),
+        Spacer(1, 12),
+        Paragraph("Batch Processing Overview", heading_style),
+    ]
+
+    overview_table = Table(batch_rows, colWidths=[24, 155, 115, 85, 80, 60], repeatRows=1, hAlign="LEFT")
+    overview_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2859e8")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, -1), font_name),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d8deea")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.extend([overview_table, Spacer(1, 14), Paragraph("Category-wise Expenditure Summary", heading_style)])
+
+    category_rows = [[
+        Paragraph("Category", body),
+        Paragraph("Receipts", body),
+        Paragraph("Processed", body),
+        Paragraph("Expenditure", body),
+        Paragraph("Share", body),
+    ]]
+    for category_name in sorted(category_stats, key=lambda name: (-Decimal(category_stats[name]["total"]), name.casefold())):
+        stat = category_stats[category_name]
+        cat_total = Decimal(stat["total"])
+        share = (cat_total / combined_total * Decimal("100")) if combined_total > 0 else Decimal("0")
+        category_rows.append([
+            Paragraph(escape(category_name), body),
+            Paragraph(str(stat["count"]), body),
+            Paragraph(str(stat["processed"]), body),
+            Paragraph(f"{cat_total:.2f}", body),
+            Paragraph(f"{share:.1f}%", body),
+        ])
+    category_table = Table(category_rows, colWidths=[185, 70, 75, 110, 79], repeatRows=1, hAlign="LEFT")
+    category_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f3b73")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, -1), font_name),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d8deea")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(category_table)
+
+    for idx, (receipt, extraction) in enumerate(documents, start=1):
+        story.append(PageBreak())
+        category_label = _receipt_category_label(receipt, extraction)
+        story.extend([
+            Paragraph(f"Receipt {idx} of {len(documents)}: {escape(receipt.original_filename)}", heading_style),
+            Paragraph(
+                f"Uploaded: {receipt.upload_date.strftime('%Y-%m-%d %H:%M')} · "
+                f"Category: {escape(category_label)} · "
+                f"Status: {escape(receipt.processing_status)} · "
+                f"OCR engine: {escape(extraction.engine if extraction else 'Not run')}",
+                body,
+            ),
+            Spacer(1, 8),
+        ])
+
+        if extraction is None:
+            story.append(
+                Paragraph(
+                    "No OCR extraction data was saved for this receipt (processing failed or has not been run yet).",
+                    body,
+                )
+            )
+            continue
+
+        warnings = json.loads(extraction.warnings_json or "[]")
+        if warnings:
+            story.append(Paragraph("Processing Notes / Warnings", heading_style))
+            for warning in warnings:
+                story.append(Paragraph(f"• {escape(str(warning))}", body))
+            story.append(Spacer(1, 6))
+
+        fields = _normalized_fields(extraction)
+        has_any_field = False
+        for section_key, section_title in SECTION_TITLES:
+            section_fields = [
+                f for f in fields
+                if f["section"] == section_key and f["value"] is not None and str(f["value"]).strip() != ""
+            ]
+            if not section_fields:
+                continue
+            has_any_field = True
+            story.append(Paragraph(section_title, heading_style))
+            field_rows = [[Paragraph("Field", body), Paragraph("Value", body)]]
+            for field in section_fields:
+                value_html = escape(str(field["value"])).replace("\n", "<br/>")
+                field_rows.append([
+                    Paragraph(escape(str(field["label"])), body),
+                    Paragraph(value_html, body),
+                ])
+            field_table = Table(field_rows, colWidths=[165, 354], repeatRows=1, hAlign="LEFT")
+            field_table.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2859e8")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, -1), font_name),
+                ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d8deea")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ]))
+            story.extend([field_table, Spacer(1, 8)])
+
+        if not has_any_field:
+            story.append(Paragraph("No structured fields were extracted for this receipt.", body))
+            story.append(Spacer(1, 6))
+
+        story.append(Paragraph("Product / Item Details", heading_style))
+        item_rows = [[
+            Paragraph("Description", body),
+            Paragraph("Category", body),
+            Paragraph("Qty", body),
+            Paragraph("Unit price", body),
+            Paragraph("Total", body),
+        ]]
+        for item in sorted(extraction.items, key=lambda row: row.position):
+            item_rows.append([
+                Paragraph(escape(item.description), body),
+                Paragraph(escape(item.category or ""), body),
+                Paragraph(escape(item.quantity or ""), body),
+                Paragraph(escape(item.unit_price or ""), body),
+                Paragraph(escape(item.total or ""), body),
+            ])
+        if len(item_rows) == 1:
+            item_rows.append([Paragraph("No line items extracted", body), "", "", "", ""])
+        item_table = Table(item_rows, colWidths=[200, 105, 45, 80, 89], repeatRows=1, hAlign="LEFT")
+        item_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eaf0ff")),
+            ("FONTNAME", (0, 0), (-1, -1), font_name),
+            ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d8deea")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("SPAN", (0, 1), (4, 1)) if len(item_rows) == 2 and not extraction.items else ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ]))
+        story.extend([item_table, Spacer(1, 10)])
+
+        if include_raw_text:
+            story.append(Paragraph("Raw OCR text", heading_style))
+            raw_text = escape(extraction.raw_text or "").replace("\n", "<br/>")
+            story.extend([Paragraph(raw_text or "No text captured.", body), Spacer(1, 8)])
+
+    document.build(story)
     output.seek(0)
     return output

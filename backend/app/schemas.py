@@ -248,3 +248,15 @@ class ReceiptPdfRequest(BaseModel):
 
 class ReceiptExcelRequest(ReceiptPdfRequest):
     pass
+
+
+class ConsolidatedPdfRequest(BaseModel):
+    receipt_ids: list[int] = Field(min_length=1, max_length=200)
+    include_raw_text: bool = False
+    batch_title: str | None = Field(default=None, max_length=200)
+
+    @model_validator(mode="after")
+    def unique_receipt_ids(self):
+        if len(self.receipt_ids) != len(set(self.receipt_ids)):
+            raise ValueError("Receipt IDs must be unique")
+        return self

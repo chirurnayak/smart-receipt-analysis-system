@@ -9,9 +9,10 @@ from sqlalchemy.orm import Session
 from ..auth import get_current_user
 from ..models import Category, Receipt, ReceiptExtraction, ReceiptLineItem, Transaction, User
 from ..database import get_db
-from ..schemas import ReceiptExcelRequest, ReceiptPdfRequest
+from ..schemas import ConsolidatedPdfRequest, ReceiptExcelRequest, ReceiptPdfRequest
 from ..services.analytics_service import scoped_query
 from ..services.export_service import (
+    consolidated_receipt_pdf,
     excel_report,
     pdf_report,
     receipt_documents_excel,
@@ -279,4 +280,47 @@ def export_receipt_excel(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="receipt-extractions.xlsx"'},
+    )
+
+
+@router.post("/receipts/consolidated-pdf")
+def export_consolidated_pdf(
+    payload: ConsolidatedPdfRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    receipts = (
+        db.query(Receipt)
+        .filter(Receipt.user_id == current_user.id, Receipt.id.in_(payload.receipt_ids))
+        .all()
+    )
+    if len(receipts) != len(payload.receipt_ids):
+        raise HTTPException(status_code=404, detail="One or more receipts were not found")
+
+    receipt_by_id = {receipt.id: receipt for receipt in receipts}
+    extractions = (
+        db.query(ReceiptExtraction)
+        .filter(
+            ReceiptExtraction.user_id == current_user.id,
+            ReceiptExtraction.receipt_id.in_(payload.receipt_ids),
+        )
+        .all()
+    )
+    extraction_by_receipt = {item.receipt_id: item for item in extractions}
+    documents = [
+        (receipt_by_id[receipt_id], extraction_by_receipt.get(receipt_id))
+        for receipt_id in payload.receipt_ids
+    ]
+    try:
+        output = consolidated_receipt_pdf(
+            documents,
+            batch_title=payload.batch_title,
+            include_raw_text=payload.include_raw_text,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return StreamingResponse(
+        output,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="batch-receipt-report.pdf"'},
     )

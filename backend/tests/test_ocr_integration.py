@@ -693,3 +693,149 @@ def test_ocr_api_returns_itemized_rows_and_raw_text_for_selected_fields(
     assert fields["cash_amount"]["value"] == "20.00"
     assert fields["change_amount"]["value"] == "3.50"
     assert fields["custom_code"]["confidence"] == "not_found"
+
+
+def test_bulk_upload_consolidated_pdf_with_batches_and_partial_failures(
+    client, auth_headers, monkeypatch
+):
+    from app.routes import ocr as ocr_route
+    from app.services.ocr_service import OCRProcessingError
+
+    groceries = client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "Groceries", "color": "#2859e8"},
+    )
+    dining = client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "Dining", "color": "#1f8a4d"},
+    )
+    assert groceries.status_code == 201
+    assert dining.status_code == 201
+    groceries_id = groceries.json()["id"]
+    dining_id = dining.json()["id"]
+
+    # Batch of 2 receipts: bulk upload, OCR, edit & save, category assignment, consolidated PDF
+    bulk_2 = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[
+            ("files", ("batch2_a.png", b"img-a", "image/png")),
+            ("files", ("batch2_b.png", b"img-b", "image/png")),
+        ],
+    )
+    assert bulk_2.status_code == 201
+    ids_2 = [r["id"] for r in bulk_2.json()]
+    assert len(ids_2) == 2
+
+    client.patch(
+        f"/api/v1/receipts/{ids_2[0]}/category",
+        headers=auth_headers,
+        json={"category_id": groceries_id},
+    )
+    client.patch(
+        f"/api/v1/receipts/{ids_2[1]}/category",
+        headers=auth_headers,
+        json={"category_id": dining_id},
+    )
+
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_document_text",
+        lambda *_args: OCRTextResult(
+            "Merchant: Fresh Mart\nDate: 2026-11-20\nMilk 2 30.00 60.00\nTotal: 60.00",
+            "tesseract",
+            [],
+            1,
+        ),
+    )
+    for rid in ids_2:
+        scan = client.post(f"/api/v1/ocr/{rid}", headers=auth_headers)
+        assert scan.status_code == 200
+        assert scan.json()["processing_status"] == "processed"
+
+    # Edit first receipt before export
+    ext = client.get(f"/api/v1/ocr/{ids_2[0]}/extraction", headers=auth_headers).json()
+    edited_fields = ext["fields"]
+    for f in edited_fields:
+        if f["key"] == "total_amount":
+            f["value"] = "75.00"
+            f["confidence"] = "manual"
+    saved = client.put(
+        f"/api/v1/ocr/{ids_2[0]}/extraction",
+        headers=auth_headers,
+        json={"fields": edited_fields, "items": ext["items"], "template_id": ext["template_id"]},
+    )
+    assert saved.status_code == 200
+
+    pdf_2 = client.post(
+        "/api/v1/exports/receipts/consolidated-pdf",
+        headers=auth_headers,
+        json={"receipt_ids": ids_2, "batch_title": "Two Receipt Batch", "include_raw_text": True},
+    )
+    assert pdf_2.status_code == 200
+    assert pdf_2.content.startswith(b"%PDF")
+    assert pdf_2.content.count(b"/Type /Page\n") + pdf_2.content.count(b"/Type /Page ") >= 3
+
+    # Batch of 5 receipts with 1 failure (must not block PDF export)
+    bulk_5 = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[("files", (f"batch5_{i}.png", f"img-{i}".encode(), "image/png")) for i in range(5)],
+    )
+    assert bulk_5.status_code == 201
+    ids_5 = [r["id"] for r in bulk_5.json()]
+
+    def maybe_fail(path, *_args, **_kwargs):
+        if ids_5[2] is not None:
+            pass
+        return OCRTextResult("Merchant: Cafe\nCoffee 1 120.00 120.00\nTotal: 120.00", "tesseract", [], 1)
+
+    monkeypatch.setattr(ocr_route, "extract_document_text", maybe_fail)
+    for idx, rid in enumerate(ids_5):
+        if idx == 2:
+            monkeypatch.setattr(
+                ocr_route,
+                "extract_document_text",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OCRProcessingError("Simulated OCR failure")),
+            )
+            fail_res = client.post(f"/api/v1/ocr/{rid}", headers=auth_headers)
+            assert fail_res.status_code == 422
+            monkeypatch.setattr(ocr_route, "extract_document_text", maybe_fail)
+        else:
+            ok_res = client.post(f"/api/v1/ocr/{rid}", headers=auth_headers)
+            assert ok_res.status_code == 200
+
+    pdf_5 = client.post(
+        "/api/v1/exports/receipts/consolidated-pdf",
+        headers=auth_headers,
+        json={"receipt_ids": ids_5, "batch_title": "Five Receipt Partial Batch"},
+    )
+    assert pdf_5.status_code == 200
+    assert pdf_5.content.startswith(b"%PDF")
+
+    # Batch of 10 receipts
+    bulk_10 = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[("files", (f"batch10_{i}.png", f"img10-{i}".encode(), "image/png")) for i in range(10)],
+    )
+    assert bulk_10.status_code == 201
+    ids_10 = [r["id"] for r in bulk_10.json()]
+    for idx, rid in enumerate(ids_10):
+        client.patch(
+            f"/api/v1/receipts/{rid}/category",
+            headers=auth_headers,
+            json={"category_id": groceries_id if idx % 2 == 0 else dining_id},
+        )
+        res = client.post(f"/api/v1/ocr/{rid}", headers=auth_headers)
+        assert res.status_code == 200
+
+    pdf_10 = client.post(
+        "/api/v1/exports/receipts/consolidated-pdf",
+        headers=auth_headers,
+        json={"receipt_ids": ids_10, "batch_title": "Ten Receipt Batch"},
+    )
+    assert pdf_10.status_code == 200
+    assert pdf_10.content.startswith(b"%PDF")

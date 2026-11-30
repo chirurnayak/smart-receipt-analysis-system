@@ -245,6 +245,23 @@ export async function uploadReceipt(
   return data
 }
 
+export async function uploadReceiptsBulk(
+  files: File[],
+  onProgress?: (percentage: number) => void,
+): Promise<Receipt[]> {
+  const formData = new FormData()
+  for (const file of files) {
+    formData.append('files', file)
+  }
+  const { data } = await api.post<Receipt[]>('/receipts/bulk', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress: event => {
+      if (event.total) onProgress?.(Math.round((event.loaded / event.total) * 30))
+    },
+  })
+  return data
+}
+
 export async function deleteReceipt(receiptId: number): Promise<void> {
   await api.delete(`/receipts/${receiptId}`)
 }
@@ -338,6 +355,25 @@ export async function downloadReceiptExcels(
   )
   const disposition = headers['content-disposition'] as string | undefined
   const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'receipt-extractions.xlsx'
+  saveBlob(data, filename)
+}
+
+export async function downloadConsolidatedPdf(
+  receiptIds: number[],
+  batchTitle: string | null,
+  includeRawText: boolean,
+): Promise<void> {
+  const { data, headers } = await api.post<Blob>(
+    '/exports/receipts/consolidated-pdf',
+    {
+      receipt_ids: receiptIds,
+      batch_title: batchTitle || null,
+      include_raw_text: includeRawText,
+    },
+    { responseType: 'blob' },
+  )
+  const disposition = headers['content-disposition'] as string | undefined
+  const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'batch-receipt-report.pdf'
   saveBlob(data, filename)
 }
 

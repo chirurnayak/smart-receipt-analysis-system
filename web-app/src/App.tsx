@@ -625,6 +625,7 @@ function App() {
 
           {activePage === 'Upload Receipt' ? (
             <BulkUploadPanel
+              categories={categories}
               onProcessed={() => setRefreshVersion(value => value + 1)}
               onReviewReceipt={openReceiptReview}
             />
