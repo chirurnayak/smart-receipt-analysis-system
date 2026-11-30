@@ -1,10 +1,14 @@
+import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from io import BytesIO
 
 import jwt
+from openpyxl import load_workbook
+from sqlalchemy import create_engine, text
 
-from app.database import BACKEND_DIR, _resolve_database_url
-from app.models import Transaction
+from app.database import BACKEND_DIR, _resolve_database_url, upgrade_schema
+from app.models import ReceiptExtraction, ReceiptLineItem, Transaction
 from app.services.ocr_service import extract_fields
 from app.services.ocr_service import OCRProcessingError
 from app.services.export_service import excel_report, pdf_report
@@ -175,3 +179,250 @@ def test_report_generators():
     pdf = pdf_report([item])
     assert excel.getvalue().startswith(b"PK")
     assert pdf.getvalue().startswith(b"%PDF")
+
+
+def test_additive_schema_upgrade_preserves_existing_receipts(tmp_path):
+    legacy_engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    with legacy_engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(100), "
+            "email VARCHAR(255), hashed_password VARCHAR(255), created_at DATETIME)"
+        ))
+        connection.execute(text(
+            "CREATE TABLE receipts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "original_filename VARCHAR(255) NOT NULL, stored_filename VARCHAR(255) NOT NULL, "
+            "file_path TEXT NOT NULL, upload_date DATETIME, processing_status VARCHAR(50))"
+        ))
+        connection.execute(text(
+            "INSERT INTO users (id, name, email, hashed_password) "
+            "VALUES (1, 'Legacy', 'legacy@example.com', 'hash')"
+        ))
+        connection.execute(text(
+            "INSERT INTO receipts (id, user_id, original_filename, stored_filename, file_path) "
+            "VALUES (42, 1, 'old.png', 'old.png', 'old.png')"
+        ))
+
+    upgrade_schema(legacy_engine)
+    upgrade_schema(legacy_engine)
+
+    with legacy_engine.connect() as connection:
+        receipt = connection.execute(
+            text("SELECT id, original_filename, category_id FROM receipts WHERE id = 42")
+        ).one()
+        assert receipt == (42, "old.png", None)
+    legacy_engine.dispose()
+
+
+def test_category_crud_assignment_filters_analytics_and_user_isolation(client, auth_headers):
+    created = client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "  Groceries ", "description": "Food shopping", "color": "#12abef"},
+    )
+    assert created.status_code == 201
+    category = created.json()
+    assert category["name"] == "Groceries"
+    assert category["color"] == "#12abef"
+    assert client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "groceries"},
+    ).status_code == 409
+
+    updated = client.patch(
+        f"/api/v1/categories/{category['id']}",
+        headers=auth_headers,
+        json={"name": "Market", "description": "Weekly purchases"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Market"
+
+    first = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("market.png", b"receipt-one", "image/png")},
+    ).json()
+    second = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("other.png", b"receipt-two", "image/png")},
+    ).json()
+    assert client.patch(
+        f"/api/v1/receipts/{first['id']}/category",
+        headers=auth_headers,
+        json={"category_id": category["id"]},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/v1/receipts/{second['id']}/category",
+        headers=auth_headers,
+        json={"category_id": category["id"]},
+    ).status_code == 200
+
+    transaction = {
+        "receipt_id": first["id"],
+        "payer_name": "Corner Market",
+        "amount": "45.00",
+        "transaction_date": "2026-03-15T10:00:00",
+        "payment_method": "Cash",
+    }
+    assert client.post("/api/v1/transactions", headers=auth_headers, json=transaction).status_code == 201
+    transaction["amount"] = "75.00"
+    assert client.post("/api/v1/transactions", headers=auth_headers, json=transaction).status_code == 201
+    user_id = client.get("/api/v1/users/me", headers=auth_headers).json()["id"]
+    from app.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        extraction = ReceiptExtraction(
+            receipt_id=first["id"],
+            user_id=user_id,
+            raw_text="Corner Market Milk",
+            engine="tesseract",
+            status="reviewed",
+            fields_json=json.dumps([
+                {"key": "merchant_name", "label": "Merchant", "value": "Corner Market", "confidence": "manual"},
+                {"key": "total_amount", "label": "Total", "value": "75.00", "confidence": "manual"},
+            ]),
+            warnings_json="[]",
+        )
+        db.add(extraction)
+        db.flush()
+        db.add(ReceiptLineItem(
+            extraction_id=extraction.id,
+            position=0,
+            description="Organic milk",
+            confidence="manual",
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    filtered = client.get(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        params={
+            "category_id": category["id"],
+            "date_from": "2026-03-01T00:00:00",
+            "date_to": "2026-03-31T23:59:59",
+            "amount_min": "50",
+            "merchant": "Market",
+            "product": "milk",
+            "status_filter": "uploaded",
+        },
+    )
+    assert filtered.status_code == 200
+    assert [row["id"] for row in filtered.json()] == [first["id"]]
+
+    breakdown = client.get(
+        "/api/v1/analytics/categories",
+        headers=auth_headers,
+        params={
+            "category_id": category["id"],
+            "date_from": "2026-03-01T00:00:00",
+            "amount_min": "50",
+            "merchant": "Market",
+            "product": "milk",
+            "status_filter": "uploaded",
+        },
+    )
+    assert breakdown.status_code == 200
+    metrics = breakdown.json()[0]
+    assert metrics["receipt_count"] == 1
+    assert metrics["confirmed_receipt_count"] == 1
+    assert metrics["incomplete_receipt_count"] == 0
+    assert metrics["total_amount"] == 75.0
+    assert metrics["spending_by_month"][0]["month"] == "2026-03"
+    assert metrics["spending_by_week"][0]["week"].startswith("2026-")
+    assert metrics["recent_receipts"][0]["receipt_id"] == first["id"]
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Other", "email": "other-category@example.com", "password": "password123"},
+    )
+    assert registered.status_code == 201
+    other_token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "other-category@example.com", "password": "password123"},
+    ).json()["access_token"]
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+    assert client.get("/api/v1/categories", headers=other_headers).json() == []
+    assert client.patch(
+        f"/api/v1/receipts/{first['id']}/category",
+        headers=other_headers,
+        json={"category_id": category["id"]},
+    ).status_code == 404
+
+    deleted = client.delete(f"/api/v1/categories/{category['id']}", headers=auth_headers)
+    assert deleted.status_code == 204
+    unassigned = client.get(f"/api/v1/receipts/{first['id']}", headers=auth_headers)
+    assert unassigned.status_code == 200
+    assert unassigned.json()["category_id"] is None
+
+
+def test_filtered_receipt_pdf_export_includes_category_scope(client, auth_headers):
+    category = client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "Travel"},
+    ).json()
+    receipt = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("travel.png", b"travel-receipt", "image/png")},
+    ).json()
+    client.patch(
+        f"/api/v1/receipts/{receipt['id']}/category",
+        headers=auth_headers,
+        json={"category_id": category["id"]},
+    )
+    from app.database import SessionLocal
+
+    user_id = client.get("/api/v1/users/me", headers=auth_headers).json()["id"]
+    db = SessionLocal()
+    try:
+        db.add(ReceiptExtraction(
+            receipt_id=receipt["id"],
+            user_id=user_id,
+            raw_text="Travel",
+            engine="tesseract",
+            status="needs_review",
+            fields_json="[]",
+            warnings_json="[]",
+        ))
+        db.commit()
+    finally:
+        db.close()
+    incomplete_export = client.post(
+        "/api/v1/exports/receipts/pdf",
+        headers=auth_headers,
+        json={"category_id": category["id"]},
+    )
+    assert incomplete_export.status_code == 409
+    db = SessionLocal()
+    try:
+        db.query(ReceiptExtraction).filter(
+            ReceiptExtraction.receipt_id == receipt["id"]
+        ).update({"status": "reviewed"})
+        db.commit()
+    finally:
+        db.close()
+    response = client.post(
+        "/api/v1/exports/receipts/pdf",
+        headers=auth_headers,
+        json={
+            "category_id": category["id"],
+            "date_from": "2020-01-01T00:00:00",
+            "date_to": "2030-01-01T00:00:00",
+        },
+    )
+    assert response.status_code == 200
+    assert response.content.startswith(b"%PDF")
+    excel = client.post(
+        "/api/v1/exports/receipts/excel",
+        headers=auth_headers,
+        json={"category_id": category["id"]},
+    )
+    assert excel.status_code == 200
+    workbook = load_workbook(BytesIO(excel.content), read_only=True)
+    summary = workbook["Category Summary"]
+    assert list(summary.values)[1][:5] == ("Travel", 1, 0, 1, 0)

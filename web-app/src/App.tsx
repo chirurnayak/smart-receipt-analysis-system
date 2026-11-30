@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import AuthPanel from './components/AuthPanel'
+import BulkUploadPanel from './components/BulkUploadPanel'
+import CategoriesPanel from './components/CategoriesPanel'
 import ReceiptReview from './components/ReceiptReview'
 import TransactionEditor from './components/TransactionEditor'
 import {
@@ -9,6 +11,7 @@ import {
 } from './services/api'
 import {
   createTransaction,
+  assignReceiptCategory,
   deleteReceipt,
   deleteTransaction,
   downloadReceipt,
@@ -16,18 +19,22 @@ import {
   downloadReceiptPdfs,
   downloadReport,
   getAnalyticsSummary,
+  getCategoryAnalytics,
   getCurrentUser,
   getDailyCollections,
   getErrorMessage,
   getMonthlyCollections,
   getPaymentMethods,
   listReceipts,
+  listCategories,
   listTransactions,
   updateTransaction,
-  uploadReceipt,
+  type CategoryAnalytics,
   type AnalyticsSummary,
   type CollectionSummary,
   type PaymentMethodSummary,
+  type ReceiptCategory,
+  type ReceiptFilters,
   type Receipt,
   type Transaction,
   type TransactionFilters,
@@ -64,6 +71,12 @@ function App() {
   const [user, setUser] = useState<User | null>(null)
   const [authChecking, setAuthChecking] = useState(() => hasValidStoredToken())
   const [receipts, setReceipts] = useState<Receipt[]>([])
+  const [receiptSearchResults, setReceiptSearchResults] = useState<Receipt[] | null>(null)
+  const [receiptFiltersApplied, setReceiptFiltersApplied] = useState<ReceiptFilters>({})
+  const [categories, setCategories] = useState<ReceiptCategory[]>([])
+  const [categoryAnalytics, setCategoryAnalytics] = useState<CategoryAnalytics[]>([])
+  const [categoryFilterDraft, setCategoryFilterDraft] = useState<ReceiptFilters>({})
+  const [categoryFiltersApplied, setCategoryFiltersApplied] = useState<ReceiptFilters>({})
   const [transactions, setTransactions] = useState<Transaction[]>([])
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null)
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodSummary[]>([])
@@ -79,7 +92,7 @@ function App() {
   const [amountMax, setAmountMax] = useState('')
   const [threshold, setThreshold] = useState('')
   const [page, setPage] = useState(1)
-  const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [receiptFilters, setReceiptFilters] = useState<ReceiptFilters>({})
   const [selectedReceiptForReview, setSelectedReceiptForReview] = useState<number | null>(() => {
     const saved = sessionStorage.getItem('receiptiq_review_receipt_id')
     const parsed = saved ? Number(saved) : NaN
@@ -100,6 +113,9 @@ function App() {
       localStorage.removeItem(ACCESS_TOKEN_KEY)
       setUser(null)
       setReceipts([])
+      setReceiptSearchResults(null)
+      setCategories([])
+      setCategoryAnalytics([])
       setTransactions([])
       setSummary(null)
       setPaymentMethods([])
@@ -142,7 +158,6 @@ function App() {
 
   useEffect(() => {
     if (!hasValidStoredToken()) {
-      setAuthChecking(false)
       return
     }
 
@@ -175,18 +190,22 @@ function App() {
       setDataLoading(true)
       Promise.all([
         listReceipts(),
+        listCategories(),
         getAnalyticsSummary({ ...dateFilters, threshold: threshold || '0' }),
         getPaymentMethods(dateFilters),
         getDailyCollections(dateFilters),
         getMonthlyCollections(dateFilters),
+        getCategoryAnalytics({ ...dateFilters, ...categoryFiltersApplied }),
       ])
-        .then(([receiptData, analyticsData, methods, daily, monthly]) => {
+        .then(([receiptData, categoryData, analyticsData, methods, daily, monthly, categoryStats]) => {
           if (!active) return
           setReceipts(receiptData)
+          setCategories(categoryData)
           setSummary(analyticsData)
           setPaymentMethods(methods)
           setDailyCollections(daily)
           setMonthlyCollections(monthly)
+          setCategoryAnalytics(categoryStats)
         })
         .catch(requestError => {
           if (active) setError(getErrorMessage(requestError, 'Could not load your account data.'))
@@ -199,7 +218,7 @@ function App() {
       active = false
       window.clearTimeout(timeout)
     }
-  }, [user, dateFrom, dateTo, threshold, refreshVersion])
+  }, [user, dateFrom, dateTo, threshold, refreshVersion, categoryFiltersApplied])
 
   useEffect(() => {
     if (!user) return
@@ -229,14 +248,15 @@ function App() {
   const pendingReceipts = receipts.filter(receipt => receipt.processing_status !== 'processed').length
   const isReceiptPage = activePage === 'All Receipts'
 
-  const filteredReceipts = useMemo(() => receipts.filter(receipt =>
+  const filteredReceipts = useMemo(() => (receiptSearchResults || receipts).filter(receipt =>
     receipt.original_filename.toLowerCase().includes(payerSearch.toLowerCase()),
-  ), [receipts, payerSearch])
+  ), [receipts, receiptSearchResults, payerSearch])
 
   const navigation = [
     { name: 'Dashboard', icon: '▦' },
     { name: 'Upload Receipt', icon: '⇧' },
     { name: 'All Receipts', icon: '▤' },
+    { name: 'Categories', icon: '◉' },
     { name: 'OCR Review', icon: '⌕' },
     { name: 'Analytics', icon: '◫' },
     { name: 'Reports', icon: '▧' },
@@ -254,31 +274,44 @@ function App() {
     setError('')
   }
 
-  async function handleUpload() {
-    if (!selectedFile) {
-      setError('Choose a receipt file before uploading.')
-      return
-    }
-    setActionLoading('upload')
-    setError('')
-    try {
-      const receipt = await uploadReceipt(selectedFile)
-      setSelectedFile(null)
-      closeTransactionForm()
-      setSelectedReceiptForReview(receipt.id)
-      setActivePage('OCR Review')
-      setRefreshVersion(value => value + 1)
-    } catch (uploadError) {
-      setError(getErrorMessage(uploadError, 'Receipt upload failed.'))
-    } finally {
-      setActionLoading('')
-    }
-  }
-
   function openReceiptReview(receiptId: number) {
     setSelectedReceiptForReview(receiptId)
     setActivePage('OCR Review')
     closeTransactionForm()
+  }
+
+  async function applyReceiptFilters() {
+    setDataLoading(true)
+    setError('')
+    try {
+      setReceiptSearchResults(await listReceipts(receiptFilters))
+      setReceiptFiltersApplied({ ...receiptFilters })
+    } catch (filterError) {
+      setError(getErrorMessage(filterError, 'Could not filter receipts.'))
+    } finally {
+      setDataLoading(false)
+    }
+  }
+
+  function clearReceiptFilters() {
+    setReceiptFilters({})
+    setReceiptFiltersApplied({})
+    setPayerSearch('')
+    setReceiptSearchResults(null)
+  }
+
+  async function changeReceiptCategory(receiptId: number, value: string) {
+    setActionLoading(`category-${receiptId}`)
+    setError('')
+    try {
+      await assignReceiptCategory(receiptId, value ? Number(value) : null)
+      setRefreshVersion(current => current + 1)
+      if (receiptSearchResults !== null) await applyReceiptFilters()
+    } catch (categoryError) {
+      setError(getErrorMessage(categoryError, 'Could not update receipt category.'))
+    } finally {
+      setActionLoading('')
+    }
   }
 
   function updateReceiptSelection(receiptId: number, selected: boolean) {
@@ -410,6 +443,40 @@ function App() {
     }
   }
 
+  async function handleExportFilteredReceipts(format: 'pdf' | 'excel') {
+    if (filteredReceipts.length === 0) return
+    setActionLoading(`export-filtered-${format}`)
+    setError('')
+    try {
+      const ids = filteredReceipts.map(receipt => receipt.id)
+      if (format === 'pdf') await downloadReceiptPdfs(ids, includeRawPdfText, receiptFiltersApplied)
+      else await downloadReceiptExcels(ids, includeRawPdfText, receiptFiltersApplied)
+    } catch (exportError) {
+      setError(getErrorMessage(exportError, `Could not export the filtered receipts as ${format.toUpperCase()}.`))
+    } finally {
+      setActionLoading('')
+    }
+  }
+
+  async function handleExportCategory(categoryId: number, format: 'pdf' | 'excel') {
+    setActionLoading(`export-category-${categoryId}-${format}`)
+    setError('')
+    try {
+      const scope = {
+        ...categoryFiltersApplied,
+        category_id: categoryId,
+        date_from: categoryFiltersApplied.date_from || dateBoundary(dateFrom),
+        date_to: categoryFiltersApplied.date_to || dateBoundary(dateTo, true),
+      }
+      if (format === 'pdf') await downloadReceiptPdfs([], includeRawPdfText, scope)
+      else await downloadReceiptExcels([], includeRawPdfText, scope)
+    } catch (exportError) {
+      setError(getErrorMessage(exportError, `Could not export the category ${format.toUpperCase()} report.`))
+    } finally {
+      setActionLoading('')
+    }
+  }
+
   async function handleExportReceiptExcels() {
     if (selectedReceiptIds.length === 0) return
     setActionLoading('export-receipts-excel')
@@ -427,6 +494,9 @@ function App() {
     localStorage.removeItem(ACCESS_TOKEN_KEY)
     setUser(null)
     setReceipts([])
+    setReceiptSearchResults(null)
+    setCategories([])
+    setCategoryAnalytics([])
     setTransactions([])
     setSelectedReceiptForReview(null)
     setSelectedReceiptIds([])
@@ -457,6 +527,7 @@ function App() {
 
   const pageTitle = activePage === 'Dashboard' ? 'Dashboard' : activePage
   const maxMethodAmount = Math.max(1, ...paymentMethods.map(method => Number(method.total_amount)))
+  const maxCategoryAmount = Math.max(1, ...categoryAnalytics.map(item => Number(item.total_amount)))
 
   return (
     <div className="app-layout">
@@ -553,39 +624,10 @@ function App() {
           )}
 
           {activePage === 'Upload Receipt' ? (
-            <section className="panel upload-panel">
-              <div className="section-heading">
-                <div>
-                  <h2>Upload a Receipt</h2>
-                  <p>Add a receipt image or PDF to your records.</p>
-                </div>
-                <button className="close-button" onClick={() => setActivePage('Dashboard')} aria-label="Close upload">✕</button>
-              </div>
-              <label className="upload-zone">
-                <input
-                  type="file"
-                  accept=".jpg,.jpeg,.png,.webp,.pdf"
-                  onChange={event => setSelectedFile(event.target.files?.[0] || null)}
-                />
-                <div className="upload-symbol">↑</div>
-                <h3>{selectedFile ? selectedFile.name : 'Drag and drop your receipt here'}</h3>
-                <p>Or click to browse files</p>
-                <span>Supported formats: JPG, JPEG, PNG, WEBP, PDF (max 10 MB)</span>
-              </label>
-              {selectedFile && (
-                <div className="selected-file">
-                  <span>📄 {selectedFile.name}</span>
-                  <button onClick={() => setSelectedFile(null)}>Remove</button>
-                </div>
-              )}
-              <div className="upload-actions">
-                <button className="secondary-button" onClick={() => setSelectedFile(null)} disabled={actionLoading === 'upload'}>Clear</button>
-                <button className="primary-button" onClick={handleUpload} disabled={actionLoading === 'upload'}>
-                  {actionLoading === 'upload' ? 'Uploading…' : 'Upload and review →'}
-                </button>
-              </div>
-              <p className="notice">After upload, run OCR in the review workspace, correct extracted values, and save them before exporting.</p>
-            </section>
+            <BulkUploadPanel
+              onProcessed={() => setRefreshVersion(value => value + 1)}
+              onReviewReceipt={openReceiptReview}
+            />
           ) : activePage === 'OCR Review' ? (
             <ReceiptReview
               key={selectedReceiptForReview ?? 'new-receipt'}
@@ -593,6 +635,11 @@ function App() {
               initialReceiptId={selectedReceiptForReview}
               onReceiptSelected={setSelectedReceiptForReview}
               onSaved={() => setRefreshVersion(value => value + 1)}
+            />
+          ) : activePage === 'Categories' ? (
+            <CategoriesPanel
+              categories={categories}
+              onChanged={() => setRefreshVersion(value => value + 1)}
             />
           ) : activePage === 'Reports' ? (
             <section className="panel report-panel">
@@ -698,6 +745,150 @@ function App() {
                 </section>
               )}
 
+              {(activePage === 'Dashboard' || activePage === 'Analytics') && (
+                <section className="panel category-analytics-panel">
+                  <div className="section-heading">
+                    <div><h2>Category spending</h2><p>Confirmed receipt totals only; incomplete receipts are listed separately.</p></div>
+                    <button className="text-button" onClick={() => setActivePage('Categories')}>Manage categories →</button>
+                  </div>
+                  {activePage === 'Analytics' && (
+                    <div className="category-filter-controls">
+                      <select
+                        aria-label="Analytics category filter"
+                        value={categoryFilterDraft.uncategorized ? 'uncategorized' : categoryFilterDraft.category_id ?? ''}
+                        onChange={event => setCategoryFilterDraft(current => ({
+                          ...current,
+                          category_id: event.target.value && event.target.value !== 'uncategorized' ? Number(event.target.value) : undefined,
+                          uncategorized: event.target.value === 'uncategorized' || undefined,
+                        }))}
+                      >
+                        <option value="">All categories</option>
+                        <option value="uncategorized">Uncategorized</option>
+                        {categories.map(category => <option key={category.id} value={category.id}>{category.name}</option>)}
+                      </select>
+                      <input className="filter-input amount-filter" type="number" min="1" max="12" placeholder="Month" value={categoryFilterDraft.month || ''} onChange={event => setCategoryFilterDraft(current => ({
+                        ...current,
+                        month: event.target.value ? Number(event.target.value) : undefined,
+                      }))} />
+                      <input className="filter-input amount-filter" type="number" min="2000" max="2100" placeholder="Year" value={categoryFilterDraft.year || ''} onChange={event => setCategoryFilterDraft(current => ({
+                        ...current,
+                        year: event.target.value ? Number(event.target.value) : undefined,
+                      }))} />
+                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Min spend" value={categoryFilterDraft.amount_min || ''} onChange={event => setCategoryFilterDraft(current => ({
+                        ...current,
+                        amount_min: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Max spend" value={categoryFilterDraft.amount_max || ''} onChange={event => setCategoryFilterDraft(current => ({
+                        ...current,
+                        amount_max: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input" placeholder="Merchant" value={categoryFilterDraft.merchant || ''} onChange={event => setCategoryFilterDraft(current => ({
+                        ...current,
+                        merchant: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input" placeholder="Product / item" value={categoryFilterDraft.product || ''} onChange={event => setCategoryFilterDraft(current => ({
+                        ...current,
+                        product: event.target.value || undefined,
+                      }))} />
+                      <select
+                        aria-label="Analytics OCR status filter"
+                        value={categoryFilterDraft.status_filter || ''}
+                        onChange={event => setCategoryFilterDraft(current => ({
+                          ...current,
+                          status_filter: event.target.value || undefined,
+                        }))}
+                      >
+                        <option value="">All statuses</option>
+                        <option value="uploaded">Pending OCR</option>
+                        <option value="processed">Processed</option>
+                        <option value="failed">Failed</option>
+                      </select>
+                      <button className="primary-button" onClick={() => setCategoryFiltersApplied({ ...categoryFilterDraft })}>Apply filters</button>
+                      <button className="secondary-button" onClick={() => {
+                        setCategoryFilterDraft({})
+                        setCategoryFiltersApplied({})
+                      }}>Clear filters</button>
+                    </div>
+                  )}
+                  <div className="category-analytics-list">
+                    {categoryAnalytics.map(category => {
+                      return (
+                        <article className="category-analytics-row" key={category.category_id ?? 'uncategorized'}>
+                          <span className="category-swatch" style={{ backgroundColor: category.color }} />
+                          <div className="category-analytics-info">
+                            <strong>{category.category_name}</strong>
+                            <span>{category.confirmed_receipt_count} confirmed · {category.incomplete_receipt_count} incomplete</span>
+                            <div className="category-meter"><span style={{ width: `${Math.max(3, Number(category.total_amount) / maxCategoryAmount * 100)}%`, backgroundColor: category.color }} /></div>
+                            <small>
+                              Average {formatCurrency(Number(category.average_amount))} ·
+                              High {formatCurrency(Number(category.highest_amount))} ·
+                              Low {formatCurrency(Number(category.lowest_amount))}
+                            </small>
+                            <small>
+                              This week {formatCurrency(Number(category.spending_by_week.at(-1)?.total_amount || 0))} ·
+                              This month {formatCurrency(Number(category.spending_by_month.at(-1)?.total_amount || 0))}
+                            </small>
+                            {category.spending_over_time.length > 0 && (
+                              <div className="category-trend">
+                                {category.spending_over_time.slice(-7).map(day => {
+                                  const peak = Math.max(1, ...category.spending_over_time.map(item => Number(item.total_amount)))
+                                  return (
+                                    <span
+                                      key={day.date}
+                                      title={`${day.date}: ${formatCurrency(Number(day.total_amount))}`}
+                                      style={{ height: `${Math.max(4, Number(day.total_amount) / peak * 30)}px`, backgroundColor: category.color }}
+                                    />
+                                  )
+                                })}
+                              </div>
+                            )}
+                            {category.spending_by_month.length > 0 && (
+                              <div className="category-period-trend" aria-label="Monthly category spending">
+                                {category.spending_by_month.slice(-6).map(month => {
+                                  const peak = Math.max(1, ...category.spending_by_month.map(item => Number(item.total_amount)))
+                                  return (
+                                    <span key={month.month}>
+                                      <i
+                                        title={`${month.month}: ${formatCurrency(Number(month.total_amount))}`}
+                                        style={{ height: `${Math.max(3, Number(month.total_amount) / peak * 24)}px`, backgroundColor: category.color }}
+                                      />
+                                      <small>{month.month.slice(5)}</small>
+                                    </span>
+                                  )
+                                })}
+                              </div>
+                            )}
+                            {category.recent_receipts.length > 0 && (
+                              <div className="category-recent-receipts">
+                                {category.recent_receipts.map(receipt => (
+                                  <button
+                                    className="text-button"
+                                    key={receipt.receipt_id}
+                                    onClick={() => openReceiptReview(receipt.receipt_id)}
+                                    title={receipt.filename}
+                                  >
+                                    {receipt.filename}
+                                    {receipt.amount !== null ? ` · ${formatCurrency(Number(receipt.amount))}` : ' · amount pending'}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <strong>{formatCurrency(Number(category.total_amount))}</strong>
+                          {category.category_id !== null && (
+                            <div className="category-report-actions">
+                              <button className="text-button" disabled={actionLoading !== ''} onClick={() => void handleExportCategory(category.category_id!, 'pdf')}>PDF</button>
+                              <button className="text-button" disabled={actionLoading !== ''} onClick={() => void handleExportCategory(category.category_id!, 'excel')}>Excel</button>
+                            </div>
+                          )}
+                        </article>
+                      )
+                    })}
+                    {categoryAnalytics.length === 0 && <div className="empty-state">No receipts match this date range.</div>}
+                  </div>
+                </section>
+              )}
+
               {activePage === 'Analytics' && (
                 <section className="analytics-grid">
                   <div className="panel collection-panel">
@@ -781,10 +972,69 @@ function App() {
                   )}
                   {isReceiptPage && (
                     <>
+                      <select
+                        aria-label="Filter by category"
+                        value={receiptFilters.uncategorized ? 'uncategorized' : receiptFilters.category_id ?? ''}
+                        onChange={event => setReceiptFilters(current => ({
+                          ...current,
+                          category_id: event.target.value && event.target.value !== 'uncategorized' ? Number(event.target.value) : undefined,
+                          uncategorized: event.target.value === 'uncategorized' || undefined,
+                        }))}
+                      >
+                        <option value="">All categories</option>
+                        <option value="uncategorized">Uncategorized</option>
+                        {categories.map(category => <option key={category.id} value={category.id}>{category.name}</option>)}
+                      </select>
+                      <input className="filter-input" type="date" aria-label="Receipt date from" value={receiptFilters.date_from?.slice(0, 10) || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        date_from: dateBoundary(event.target.value),
+                      }))} />
+                      <input className="filter-input" type="date" aria-label="Receipt date to" value={receiptFilters.date_to?.slice(0, 10) || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        date_to: dateBoundary(event.target.value, true),
+                      }))} />
+                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Min amount" value={receiptFilters.amount_min || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        amount_min: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Max amount" value={receiptFilters.amount_max || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        amount_max: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input" placeholder="Merchant" value={receiptFilters.merchant || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        merchant: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input" placeholder="Product / item" value={receiptFilters.product || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        product: event.target.value || undefined,
+                      }))} />
+                      <select
+                        aria-label="Filter by OCR status"
+                        value={receiptFilters.status_filter || ''}
+                        onChange={event => setReceiptFilters(current => ({
+                          ...current,
+                          status_filter: event.target.value || undefined,
+                        }))}
+                      >
+                        <option value="">All OCR statuses</option>
+                        <option value="uploaded">Pending OCR</option>
+                        <option value="processed">Processed</option>
+                        <option value="failed">Failed</option>
+                      </select>
+                      <input className="filter-input amount-filter" type="number" min="1" max="12" placeholder="Month" value={receiptFilters.month || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        month: event.target.value ? Number(event.target.value) : undefined,
+                      }))} />
+                      <input className="filter-input amount-filter" type="number" min="2000" max="2100" placeholder="Year" value={receiptFilters.year || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        year: event.target.value ? Number(event.target.value) : undefined,
+                      }))} />
+                      <button className="primary-button" onClick={() => void applyReceiptFilters()}>Apply filters</button>
                       <button className="secondary-button" onClick={() => {
-                        setPayerSearch('')
+                        clearReceiptFilters()
                         setPage(1)
-                      }}>Clear search</button>
+                      }}>Clear filters</button>
                       <label className="export-raw-toggle">
                         <input type="checkbox" checked={includeRawPdfText} onChange={event => setIncludeRawPdfText(event.target.checked)} />
                         Include OCR text
@@ -796,6 +1046,24 @@ function App() {
                       >
                         {actionLoading === 'export-receipts-excel' ? 'Generating Excel…' : `Export ${selectedReceiptIds.length || ''} selected Excel`}
                       </button>
+                      {receiptSearchResults !== null && (
+                        <>
+                          <button
+                            className="secondary-button"
+                            onClick={() => void handleExportFilteredReceipts('excel')}
+                            disabled={filteredReceipts.length === 0 || actionLoading !== ''}
+                          >
+                            Export filtered Excel
+                          </button>
+                          <button
+                            className="secondary-button"
+                            onClick={() => void handleExportFilteredReceipts('pdf')}
+                            disabled={filteredReceipts.length === 0 || actionLoading !== ''}
+                          >
+                            Export filtered PDF
+                          </button>
+                        </>
+                      )}
                       <button
                         className="primary-button"
                         onClick={handleExportReceiptPdfs}
@@ -827,6 +1095,7 @@ function App() {
                         <th>AMOUNT</th>
                         <th>STATUS</th>
                         <th>{isReceiptPage ? 'OCR' : 'PAYMENT'}</th>
+                        {isReceiptPage && <th>CATEGORY</th>}
                         {!isReceiptPage && <th>REFERENCE</th>}
                         <th>ACTIONS</th>
                       </tr>
@@ -851,6 +1120,17 @@ function App() {
                             <td className="amount-cell">—</td>
                             <td><span className={`status-badge ${processed ? 'verified' : 'pending'}`}><span />{receipt.processing_status}</span></td>
                             <td>{processed ? 'Available' : 'Not scanned'}</td>
+                            <td>
+                              <select
+                                aria-label={`Category for ${receipt.original_filename}`}
+                                value={receipt.category_id ?? ''}
+                                disabled={actionLoading === `category-${receipt.id}`}
+                                onChange={event => void changeReceiptCategory(receipt.id, event.target.value)}
+                              >
+                                <option value="">Uncategorized</option>
+                                {categories.map(category => <option key={category.id} value={category.id}>{category.name}</option>)}
+                              </select>
+                            </td>
                             <td className="row-actions">
                               <button className="text-button" disabled={busy} onClick={() => openReceiptReview(receipt.id)}>Review / OCR</button>
                               <button className="text-button" disabled={busy} onClick={() => openTransactionForm(receipt.id)}>Add payment</button>

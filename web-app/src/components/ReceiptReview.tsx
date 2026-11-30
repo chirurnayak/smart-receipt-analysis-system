@@ -125,12 +125,7 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
   useEffect(() => {
     let active = true
     let objectUrl = ''
-    setResult(null)
-    setFields([])
-    setItems([])
-    setError('')
     if (receiptId === null) {
-      setPreviewUrl('')
       return () => {
         active = false
       }

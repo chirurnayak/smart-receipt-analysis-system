@@ -35,6 +35,33 @@ class ReceiptOut(BaseModel):
     original_filename: str
     upload_date: datetime
     processing_status: str
+    category_id: int | None = None
+    category_name: str | None = None
+
+
+class CategoryCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=500)
+    color: str = Field(default="#2859e8", pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
+class CategoryUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=500)
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
+class CategoryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: str
+    description: str
+    color: str
+    created_at: datetime
+
+
+class ReceiptCategoryUpdate(BaseModel):
+    category_id: int | None = None
 
 
 class TransactionBase(BaseModel):
@@ -178,13 +205,44 @@ class SaveReceiptExtraction(BaseModel):
 
 
 class ReceiptPdfRequest(BaseModel):
-    receipt_ids: list[int] = Field(min_length=1, max_length=50)
+    receipt_ids: list[int] | None = Field(default=None, min_length=1, max_length=500)
+    category_id: int | None = Field(default=None, gt=0)
+    uncategorized: bool = False
+    date_from: datetime | None = None
+    date_to: datetime | None = None
+    month: int | None = Field(default=None, ge=1, le=12)
+    year: int | None = Field(default=None, ge=2000, le=2100)
+    amount_min: Decimal | None = Field(default=None, ge=0)
+    amount_max: Decimal | None = Field(default=None, ge=0)
+    merchant: str | None = Field(default=None, max_length=255)
+    product: str | None = Field(default=None, max_length=255)
+    status_filter: str | None = Field(default=None, max_length=50)
     include_raw_text: bool = False
 
     @model_validator(mode="after")
-    def unique_receipt_ids(self):
-        if len(self.receipt_ids) != len(set(self.receipt_ids)):
+    def validate_receipt_scope(self):
+        if self.receipt_ids and len(self.receipt_ids) != len(set(self.receipt_ids)):
             raise ValueError("Receipt IDs must be unique")
+        if self.category_id is not None and self.uncategorized:
+            raise ValueError("Choose either a category or uncategorized receipts")
+        if not self.receipt_ids and not any((
+            self.category_id is not None,
+            self.uncategorized,
+            self.date_from,
+            self.date_to,
+            self.month,
+            self.year,
+            self.amount_min is not None,
+            self.amount_max is not None,
+            self.merchant,
+            self.product,
+            self.status_filter,
+        )):
+            raise ValueError("Choose receipt IDs, a category, or a date range")
+        if self.date_from and self.date_to and self.date_from > self.date_to:
+            raise ValueError("date_from must be before date_to")
+        if self.amount_min is not None and self.amount_max is not None and self.amount_min > self.amount_max:
+            raise ValueError("amount_min must not exceed amount_max")
         return self
 
 

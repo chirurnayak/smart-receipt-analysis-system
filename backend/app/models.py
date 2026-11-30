@@ -21,6 +21,21 @@ class User(Base):
     extraction_templates = relationship(
         "ExtractionTemplate", back_populates="user", cascade="all, delete-orphan"
     )
+    categories = relationship("Category", back_populates="user", cascade="all, delete-orphan")
+
+
+class Category(Base):
+    __tablename__ = "categories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    description: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    color: Mapped[str] = mapped_column(String(7), default="#2859e8", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    user = relationship("User", back_populates="categories")
+    receipts = relationship("Receipt", back_populates="category")
 
 
 class Receipt(Base):
@@ -33,8 +48,12 @@ class Receipt(Base):
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
     upload_date: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     processing_status: Mapped[str] = mapped_column(String(50), default="uploaded")
+    category_id: Mapped[int | None] = mapped_column(
+        ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     user = relationship("User", back_populates="receipts")
+    category = relationship("Category", back_populates="receipts")
     transactions = relationship("Transaction", back_populates="receipt")
     extraction = relationship(
         "ReceiptExtraction",
@@ -42,6 +61,10 @@ class Receipt(Base):
         cascade="all, delete-orphan",
         uselist=False,
     )
+
+    @property
+    def category_name(self) -> str | None:
+        return self.category.name if self.category else None
 
 
 class Transaction(Base):

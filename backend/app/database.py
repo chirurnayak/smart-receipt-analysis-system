@@ -1,8 +1,8 @@
 import os
 from pathlib import Path
 
-from sqlalchemy import create_engine
-from sqlalchemy.engine import URL, make_url
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Engine, URL, make_url
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 
@@ -40,3 +40,22 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def upgrade_schema(target_engine: Engine = engine) -> None:
+    """Apply additive SQLite changes while preserving existing receipt records."""
+    Base.metadata.create_all(bind=target_engine)
+    if target_engine.dialect.name != "sqlite":
+        return
+    columns = {column["name"] for column in inspect(target_engine).get_columns("receipts")}
+    if "category_id" not in columns:
+        with target_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE receipts ADD COLUMN category_id INTEGER "
+                    "REFERENCES categories(id) ON DELETE SET NULL"
+                )
+            )
+            connection.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_receipts_category_id ON receipts(category_id)")
+            )

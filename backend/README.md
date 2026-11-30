@@ -1,7 +1,7 @@
 # Backend
 
 FastAPI backend for authenticated receipt uploads, OCR extraction, transaction management,
-payment analytics, and Excel/PDF exports.
+user-defined receipt categories, payment analytics, and Excel/PDF exports.
 
 ## Project structure
 
@@ -36,6 +36,10 @@ Set `JWT_SECRET_KEY` in `.env` to a long random value. SQLite is the default dat
 The FastAPI application loads `backend/.env` automatically. Set `CORS_ORIGINS` to a
 comma-separated list of frontend origins; the example includes `http://127.0.0.1:5173`.
 Use the actual origin shown by Vite if it selects another port.
+
+On startup, the backend creates missing tables and applies a non-destructive SQLite
+upgrade that adds the nullable `receipts.category_id` column and its index. Existing
+receipt rows are preserved and remain uncategorized until assigned.
 
 Install Tesseract OCR from https://github.com/tesseract-ocr/tesseract and ensure
 `tesseract.exe` is on `PATH`. English and Kannada Tesseract language data are required
@@ -119,11 +123,16 @@ pytest -q
 - `GET /api/v1/users/me`
 - `POST /api/v1/receipts`
 - `POST /api/v1/receipts/bulk`
-- `GET /api/v1/receipts`
+- `GET /api/v1/receipts` (category, date/month/year, amount, merchant/product, and OCR-status filters)
+- `PATCH /api/v1/receipts/{receipt_id}/category`
 - `GET /api/v1/receipts/{receipt_id}`
 - `GET /api/v1/receipts/{receipt_id}/preview`
 - `GET /api/v1/receipts/{receipt_id}/download`
 - `DELETE /api/v1/receipts/{receipt_id}`
+- `GET /api/v1/categories`
+- `POST /api/v1/categories`
+- `PATCH /api/v1/categories/{category_id}`
+- `DELETE /api/v1/categories/{category_id}`
 - `POST /api/v1/transactions`
 - `GET /api/v1/transactions`
 - `GET /api/v1/transactions/{transaction_id}`
@@ -140,9 +149,11 @@ pytest -q
 - `GET /api/v1/analytics/daily`
 - `GET /api/v1/analytics/monthly`
 - `GET /api/v1/analytics/payment-methods`
+- `GET /api/v1/analytics/categories`
 - `GET /api/v1/exports/excel`
 - `GET /api/v1/exports/pdf`
 - `POST /api/v1/exports/receipts/pdf`
+- `POST /api/v1/exports/receipts/excel`
 
 All protected routes require `Authorization: Bearer <access_token>`.
 OCR templates, uploaded receipts, reviewed extractions, and receipt PDF exports are
@@ -162,6 +173,22 @@ npm.cmd install
 $env:VITE_API_BASE_URL = "http://127.0.0.1:8001/api/v1"
 npm.cmd run dev
 ```
+
+The web upload workspace accepts multiple image/PDF files, previews and de-duplicates
+the selection, and uploads/processes up to two documents concurrently. Each document
+has independent status and retry. The Camera control uses the browser's image-capture
+input (`capture="environment"`); mobile browser/device permissions apply. Captured
+images join the same queue. When Gemini is selected, users must explicitly consent
+before the browser sends any queued receipt to the backend for cloud processing;
+choosing a local OCR engine keeps processing on the configured local pipeline.
+
+Categories are account-owned. Deleting one only clears its assignment; it never
+deletes receipts. Category analytics count the latest saved transaction per receipt
+to avoid duplicate receipt totals and report receipts without a confirmed amount as
+incomplete rather than treating them as zero. Category receipt PDF/Excel reports can
+be filtered by category or by selected receipt IDs, and require reviewed/saved OCR
+extractions. The Excel receipt report separates item rows and includes a category
+summary.
 
 Example registration:
 
