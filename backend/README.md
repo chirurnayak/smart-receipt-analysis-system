@@ -37,17 +37,17 @@ The FastAPI application loads `backend/.env` automatically. Set `CORS_ORIGINS` t
 comma-separated list of frontend origins; the example includes `http://127.0.0.1:5173`.
 Use the actual origin shown by Vite if it selects another port.
 
-On startup, the backend creates missing tables and applies a non-destructive SQLite
-upgrade that adds the nullable `receipts.category_id` column and its index. Existing
-receipt rows are preserved and remain uncategorized until assigned.
+On startup, the backend creates missing tables and applies additive SQLite schema
+upgrades for receipt categories, batches, and the per-user Gemini OCR preference.
+Existing receipt and user data is preserved.
 
 Install Tesseract OCR from https://github.com/tesseract-ocr/tesseract and ensure
 `tesseract.exe` is on `PATH`. English and Kannada Tesseract language data are required
 for printed text recognition. PDF OCR also requires Poppler. `POPPLER_PATH` is read by
 the backend and passed to `pdf2image` for both PDF page inspection and rendering. The
-`.env.example` uses the local development installation path; change it in `.env` if
-Poppler is installed elsewhere. The directory must contain `pdftoppm.exe` and
-`pdfinfo.exe`. Leaving the setting empty uses the executables on `PATH`.
+Set `POPPLER_PATH` in `.env` if Poppler is not on `PATH`. The directory must contain
+`pdftoppm.exe` and `pdfinfo.exe`; leaving the setting empty uses the executables on
+`PATH`.
 
 PaddleOCR and TrOCR download their pretrained models on first use. The default
 PaddleOCR PP-OCRv6 models do not provide Kannada recognition. Its `lang="ka"` mapping
@@ -73,19 +73,16 @@ Google Gemini API key in `backend/.env` as `GEMINI_API_KEY=...`; the key is read
 that file only and is never sent to or stored by the React frontend. Do not commit the
 `.env` file. Restart the backend after changing the setting.
 
-Gemini is the default selected engine in the receipt review screen, but each scan
-requires the user to check the Google-processing consent box; without consent the
-backend rejects the request without sending the document. The original image or PDF and the selected
-template's field definitions, descriptions, and synonyms are sent to Google's API
-only for that consented scan. Google API quotas and applicable pricing/data policies
-may apply. Leave Gemini unselected to use local OCR only.
+Cloud OCR is disabled by default. An authenticated user can enable or disable the
+persistent preference in the upload workspace; when enabled, receipt documents are
+sent to Google's Gemini API automatically for processing. The preference is stored
+on the user's account. When disabled, processing uses the local OCR engines only.
+Google API quotas and applicable pricing/data policies may apply.
 
-When Gemini is unavailable, rate-limited, times out, or returns invalid data, the
-backend reports a sanitized warning and falls back to local OCR: PaddleOCR first,
-then Tesseract; TrOCR is attempted after those return no text for a document type
-labelled as handwriting/notes and only for English or English+Kannada input. Gemini
-results are still marked for user review before saving. Local Kannada handwriting
-recognition is not provided by the configured engines.
+When Gemini is enabled but unavailable, rate-limited, times out, or returns invalid
+data, the backend falls back to local OCR. PaddleOCR and Tesseract handle printed
+text, and TrOCR is available for appropriate handwriting cases. Gemini credentials
+remain in `backend/.env`; they are not sent to the frontend.
 
 Verify the OCR dependencies and local model caches from this directory:
 
@@ -121,8 +118,10 @@ pytest -q
 - `POST /api/v1/auth/register`
 - `POST /api/v1/auth/login`
 - `GET /api/v1/users/me`
+- `PATCH /api/v1/users/me` (update the cloud OCR preference)
 - `POST /api/v1/receipts`
 - `POST /api/v1/receipts/bulk`
+- `GET /api/v1/receipts/batches`
 - `GET /api/v1/receipts` (category, date/month/year, amount, merchant/product, and OCR-status filters)
 - `PATCH /api/v1/receipts/{receipt_id}/category`
 - `GET /api/v1/receipts/{receipt_id}`
@@ -143,6 +142,8 @@ pytest -q
 - `PUT /api/v1/ocr/templates/{template_id}`
 - `DELETE /api/v1/ocr/templates/{template_id}`
 - `POST /api/v1/ocr/{receipt_id}`
+- `POST /api/v1/ocr/batches/{batch_id}`
+- `GET /api/v1/ocr/batches/{batch_id}`
 - `GET /api/v1/ocr/{receipt_id}/extraction`
 - `PUT /api/v1/ocr/{receipt_id}/extraction`
 - `GET /api/v1/analytics/summary`
@@ -152,6 +153,7 @@ pytest -q
 - `GET /api/v1/analytics/payment-methods`
 - `GET /api/v1/analytics/categories`
 - `POST /api/v1/exports/receipts/pdf`
+- `POST /api/v1/exports/receipts/consolidated-pdf`
 - `POST /api/v1/exports/receipts/excel`
 
 The smart analytics endpoint filters receipt-linked transaction records by date,
@@ -161,14 +163,13 @@ are not stored by the current transaction schema, so the endpoint reports that
 limitation rather than estimating revenue or payment statuses.
 
 All protected routes require `Authorization: Bearer <access_token>`.
-OCR templates, uploaded receipts, reviewed extractions, and receipt PDF exports are
-scoped to the authenticated account. Run OCR with `engine=gemini` and `consent=true`
-only after the user has explicitly consented, or select `tesseract`, `paddle`, or
-`trocr` for local processing. `language` accepts `eng`, `kan`, or `eng+kan`. TrOCR is
-for English handwriting only. Save reviewed field/item corrections through the
-extraction `PUT` route before using receipt PDF export. Its request accepts
-`receipt_ids` and the optional `include_raw_text` flag; every selected receipt must
-have a saved extraction.
+OCR templates, uploaded receipts, reviewed extractions, batch results, and receipt
+PDF exports are scoped to the authenticated account. Bulk upload creates one ordered
+batch with a combined source PDF. The backend chooses Gemini or local OCR from the
+authenticated user's preference; normal users do not choose an engine per upload.
+Batch processing keeps each receipt separate. The consolidated PDF includes receipt
+details and source pages, without calculating a batch-wide transaction total. Excel
+export remains available for structured receipt data.
 
 Run the frontend separately from `web-app`:
 
@@ -179,13 +180,12 @@ $env:VITE_API_BASE_URL = "http://127.0.0.1:8001/api/v1"
 npm.cmd run dev
 ```
 
-The web upload workspace accepts multiple image/PDF files, previews and de-duplicates
-the selection, and uploads/processes up to two documents concurrently. Each document
-has independent status and retry. The Camera control uses the browser's image-capture
-input (`capture="environment"`); mobile browser/device permissions apply. Captured
-images join the same queue. When Gemini is selected, users must explicitly consent
-before the browser sends any queued receipt to the backend for cloud processing;
-choosing a local OCR engine keeps processing on the configured local pipeline.
+The web upload workspace accepts multiple image/PDF files in one ordered batch,
+previews them together, and allows files to be removed before processing. It displays
+unified progress, restores saved batches, and provides one consolidated PDF download.
+Users can enable or disable the persistent Gemini cloud OCR preference; when disabled,
+the backend uses local OCR. The Camera control uses the browser's image-capture input
+(`capture="environment"`); mobile browser/device permissions apply.
 
 Categories are account-owned. Deleting one only clears its assignment; it never
 deletes receipts. Category analytics count the latest saved transaction per receipt

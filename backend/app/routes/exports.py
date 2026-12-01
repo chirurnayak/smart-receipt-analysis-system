@@ -1,5 +1,8 @@
 from datetime import datetime
 from decimal import Decimal
+import os
+from pathlib import Path
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -7,7 +10,7 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
-from ..models import Category, Receipt, ReceiptExtraction, ReceiptLineItem, Transaction, User
+from ..models import Category, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
 from ..database import get_db
 from ..schemas import ConsolidatedPdfRequest, ReceiptExcelRequest, ReceiptPdfRequest
 from ..services.export_service import (
@@ -217,36 +220,63 @@ def export_consolidated_pdf(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    receipts = (
-        db.query(Receipt)
-        .filter(Receipt.user_id == current_user.id, Receipt.id.in_(payload.receipt_ids))
-        .all()
-    )
-    if len(receipts) != len(payload.receipt_ids):
-        raise HTTPException(status_code=404, detail="One or more receipts were not found")
+    batch = None
+    source_pdf_path = None
+    if payload.batch_id:
+        batch = db.get(ReceiptBatch, payload.batch_id)
+        if batch is None or batch.user_id != current_user.id:
+            raise HTTPException(status_code=404, detail="Receipt batch not found")
+        source_pdf_path = Path(batch.source_pdf_path)
+        if not source_pdf_path.is_file():
+            raise HTTPException(status_code=409, detail="The combined source PDF is unavailable")
+        receipts = (
+            db.query(Receipt)
+            .filter(Receipt.user_id == current_user.id, Receipt.batch_id == batch.id)
+            .order_by(Receipt.batch_order)
+            .all()
+        )
+        if not receipts:
+            raise HTTPException(status_code=404, detail="Receipt batch is empty")
+        receipt_ids = [receipt.id for receipt in receipts]
+    else:
+        receipt_ids = payload.receipt_ids or []
+        receipts = (
+            db.query(Receipt)
+            .filter(Receipt.user_id == current_user.id, Receipt.id.in_(receipt_ids))
+            .all()
+        )
+        if len(receipts) != len(receipt_ids):
+            raise HTTPException(status_code=404, detail="One or more receipts were not found")
 
     receipt_by_id = {receipt.id: receipt for receipt in receipts}
-    extractions = (
-        db.query(ReceiptExtraction)
-        .filter(
-            ReceiptExtraction.user_id == current_user.id,
-            ReceiptExtraction.receipt_id.in_(payload.receipt_ids),
-        )
-        .all()
-    )
+    extractions = db.query(ReceiptExtraction).filter(
+        ReceiptExtraction.user_id == current_user.id,
+        ReceiptExtraction.receipt_id.in_(receipt_ids),
+    ).all()
     extraction_by_receipt = {item.receipt_id: item for item in extractions}
-    documents = [
-        (receipt_by_id[receipt_id], extraction_by_receipt.get(receipt_id))
-        for receipt_id in payload.receipt_ids
-    ]
+    documents = [(receipt_by_id[receipt_id], extraction_by_receipt.get(receipt_id)) for receipt_id in receipt_ids]
     try:
         output = consolidated_receipt_pdf(
             documents,
             batch_title=payload.batch_title,
             include_raw_text=payload.include_raw_text,
+            batch_id=batch.id if batch else None,
+            source_pdf_path=source_pdf_path,
         )
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if batch is not None:
+        report_path = source_pdf_path.with_name(f"{batch.id}-report.pdf")
+        temporary_path = report_path.with_name(f"{report_path.stem}-{uuid.uuid4().hex}.tmp")
+        try:
+            temporary_path.write_bytes(output.getvalue())
+            os.replace(temporary_path, report_path)
+        except OSError as exc:
+            temporary_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="Unable to store the consolidated PDF") from exc
+        batch.report_pdf_path = str(report_path)
+        batch.report_title = (payload.batch_title or "").strip() or "Consolidated Receipt Report"
+        db.commit()
     return StreamingResponse(
         output,
         media_type="application/pdf",

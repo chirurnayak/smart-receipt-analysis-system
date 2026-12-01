@@ -12,8 +12,9 @@ from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
 from ..database import BACKEND_DIR, get_db
-from ..models import Category, Receipt, ReceiptExtraction, ReceiptLineItem, Transaction, User
-from ..schemas import ReceiptCategoryUpdate, ReceiptOut
+from ..models import Category, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
+from ..schemas import ReceiptBatchSummary, ReceiptCategoryUpdate, ReceiptOut
+from ..services.document_service import combine_documents_to_pdf
 
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
@@ -82,26 +83,89 @@ def upload_receipt(
 @router.post("/bulk", response_model=list[ReceiptOut], status_code=status.HTTP_201_CREATED)
 def upload_receipts(
     files: list[UploadFile] = File(...),
+    batch_id: str | None = Query(default=None, min_length=32, max_length=32),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="At least one file is required")
-    receipts = []
-    for upload in files:
-        original_name, stored_name = validate_and_save(upload)
-        receipt = Receipt(
-            user_id=current_user.id,
-            original_filename=original_name,
-            stored_filename=stored_name,
-            file_path=str(UPLOAD_DIR / stored_name),
+    batch = None
+    if batch_id:
+        batch = db.get(ReceiptBatch, batch_id)
+        if batch is None or batch.user_id != current_user.id:
+            raise HTTPException(status_code=404, detail="Receipt batch not found")
+
+    saved_files: list[tuple[str, str, Path]] = []
+    source_pdf_path: Path | None = None
+    previous_source_path = Path(batch.source_pdf_path) if batch and batch.source_pdf_path else None
+    try:
+        for upload in files:
+            original_name, stored_name = validate_and_save(upload)
+            saved_files.append((original_name, stored_name, UPLOAD_DIR / stored_name))
+
+        if batch is None:
+            batch = ReceiptBatch(
+                id=uuid.uuid4().hex,
+                user_id=current_user.id,
+                processing_status="uploaded",
+                source_pdf_path="",
+            )
+
+        existing_receipts = (
+            db.query(Receipt)
+            .filter(Receipt.batch_id == batch.id, Receipt.user_id == current_user.id)
+            .order_by(Receipt.batch_order)
+            .all()
         )
-        db.add(receipt)
-        receipts.append(receipt)
-    db.commit()
-    for receipt in receipts:
-        db.refresh(receipt)
-    return receipts
+        document_paths = [
+            resolve_receipt_path(receipt.file_path)
+            for receipt in existing_receipts
+        ] + [stored_path for _, _, stored_path in saved_files]
+        source_pdf = combine_documents_to_pdf(document_paths)
+        batch_directory = UPLOAD_DIR / "batches"
+        batch_directory.mkdir(parents=True, exist_ok=True)
+        source_pdf_path = batch_directory / f"{batch.id}-{uuid.uuid4().hex}-source.pdf"
+        source_pdf_path.write_bytes(source_pdf.getvalue())
+
+        if batch not in db:
+            db.add(batch)
+        batch.source_pdf_path = str(source_pdf_path)
+        batch.processing_status = "uploaded"
+        batch.report_pdf_path = None
+        batch.report_title = None
+        new_receipts = [
+            Receipt(
+                user_id=current_user.id,
+                original_filename=original_name,
+                stored_filename=stored_name,
+                file_path=str(stored_path),
+                batch_id=batch.id,
+                batch_order=len(existing_receipts) + index,
+            )
+            for index, (original_name, stored_name, stored_path) in enumerate(saved_files)
+        ]
+        db.add_all(new_receipts)
+        db.commit()
+        for receipt in new_receipts:
+            db.refresh(receipt)
+    except ValueError as exc:
+        db.rollback()
+        for _, _, saved_path in saved_files:
+            saved_path.unlink(missing_ok=True)
+        if source_pdf_path is not None:
+            source_pdf_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception:
+        db.rollback()
+        for _, _, saved_path in saved_files:
+            saved_path.unlink(missing_ok=True)
+        if source_pdf_path is not None:
+            source_pdf_path.unlink(missing_ok=True)
+        raise
+
+    if previous_source_path and previous_source_path != source_pdf_path:
+        previous_source_path.unlink(missing_ok=True)
+    return new_receipts
 
 
 @router.get("", response_model=list[ReceiptOut])
@@ -202,6 +266,34 @@ def list_receipts(
     return query.order_by(Receipt.upload_date.desc()).all()
 
 
+@router.get("/batches", response_model=list[ReceiptBatchSummary])
+def list_receipt_batches(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(ReceiptBatch, func.count(Receipt.id))
+        .outerjoin(Receipt, Receipt.batch_id == ReceiptBatch.id)
+        .filter(ReceiptBatch.user_id == current_user.id)
+        .group_by(ReceiptBatch.id)
+        .order_by(ReceiptBatch.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    return [
+        ReceiptBatchSummary(
+            batch_id=batch.id,
+            processing_status=batch.processing_status,
+            created_at=batch.created_at,
+            receipt_count=count,
+            report_available=bool(
+                batch.report_pdf_path and Path(batch.report_pdf_path).is_file()
+            ),
+        )
+        for batch, count in rows
+    ]
+
+
 def owned_receipt(receipt_id: int, db: Session, user: User) -> Receipt:
     receipt = db.get(Receipt, receipt_id)
     if not receipt or receipt.user_id != user.id:
@@ -227,6 +319,9 @@ def assign_receipt_category(
         if category is None or category.user_id != current_user.id:
             raise HTTPException(status_code=404, detail="Category not found")
     receipt.category_id = payload.category_id
+    if receipt.batch is not None:
+        receipt.batch.report_pdf_path = None
+        receipt.batch.report_title = None
     db.commit()
     db.refresh(receipt)
     return receipt
@@ -259,7 +354,49 @@ def preview_receipt(receipt_id: int, db: Session = Depends(get_db), current_user
 def delete_receipt(receipt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     receipt = owned_receipt(receipt_id, db, current_user)
     path = resolve_receipt_path(receipt.file_path)
+    batch = receipt.batch
+    old_source_path = Path(batch.source_pdf_path) if batch and batch.source_pdf_path else None
+    replacement_source_path = None
+    if batch is not None:
+        remaining = (
+            db.query(Receipt)
+            .filter(
+                Receipt.batch_id == batch.id,
+                Receipt.user_id == current_user.id,
+                Receipt.id != receipt.id,
+            )
+            .order_by(Receipt.batch_order)
+            .all()
+        )
+        try:
+            if remaining:
+                if old_source_path is None:
+                    raise HTTPException(status_code=409, detail="The combined source PDF is unavailable")
+                source_pdf = combine_documents_to_pdf([
+                    resolve_receipt_path(item.file_path) for item in remaining
+                ])
+                replacement_source_path = old_source_path.with_name(
+                    f"{batch.id}-{uuid.uuid4().hex}-source.pdf"
+                )
+                replacement_source_path.write_bytes(source_pdf.getvalue())
+                batch.source_pdf_path = str(replacement_source_path)
+                for position, item in enumerate(remaining):
+                    item.batch_order = position
+                batch.report_pdf_path = None
+                batch.report_title = None
+            else:
+                db.delete(batch)
+            db.delete(receipt)
+            db.commit()
+        except Exception:
+            db.rollback()
+            if replacement_source_path is not None:
+                replacement_source_path.unlink(missing_ok=True)
+            raise
+    else:
+        db.delete(receipt)
+        db.commit()
     if path.is_file():
-        path.unlink()
-    db.delete(receipt)
-    db.commit()
+        path.unlink(missing_ok=True)
+    if old_source_path and old_source_path != replacement_source_path:
+        old_source_path.unlink(missing_ok=True)

@@ -1,11 +1,30 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments and caches
+venv/
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded documents and generated exports
+uploads/
+backend/uploads/
+exports/
+
+# Frontend dependencies and build output
 node_modules/
 dist/
-.env
-uploads/
-exports/
+
+# Android/Gradle local build files
 .gradle/
 build/
 local.properties

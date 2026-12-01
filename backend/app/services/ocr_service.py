@@ -2,7 +2,7 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import cv2
 import numpy as np
@@ -80,11 +80,17 @@ def _pdf_page_count(path: Path, poppler_path: str | None) -> int:
     return pages
 
 
-def _document_pages(path: Path) -> tuple[Iterator[np.ndarray], bool, int]:
+def _document_pages(
+    path: Path,
+    on_page_error: Callable[[int, str], None] | None = None,
+    rendered_page_numbers: list[int] | None = None,
+) -> tuple[Iterator[np.ndarray], bool, int]:
     suffix = path.suffix.lower()
     if suffix != ".pdf":
         if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
             raise OCRProcessingError("Unsupported document format")
+        if rendered_page_numbers is not None:
+            rendered_page_numbers.append(1)
         return iter([_read_image(path)]), False, 1
 
     try:
@@ -106,9 +112,19 @@ def _document_pages(path: Path) -> tuple[Iterator[np.ndarray], bool, int]:
                     poppler_path=poppler_path,
                 )
             except Exception as exc:
-                raise OCRProcessingError(f"Unable to render PDF page {page_number}: {exc}") from exc
+                message = f"Unable to render PDF page {page_number}: {exc}"
+                if on_page_error is None:
+                    raise OCRProcessingError(message) from exc
+                on_page_error(page_number, message)
+                continue
             if not rendered:
-                raise OCRProcessingError(f"Poppler returned no image for PDF page {page_number}")
+                message = f"Poppler returned no image for PDF page {page_number}"
+                if on_page_error is None:
+                    raise OCRProcessingError(message)
+                on_page_error(page_number, message)
+                continue
+            if rendered_page_numbers is not None:
+                rendered_page_numbers.append(page_number)
             yield np.asarray(rendered[0].convert("RGB"))
 
     return render_pages(), True, page_count
@@ -320,11 +336,21 @@ def extract_document_text(
         raise OCRProcessingError(f"Unsupported OCR engine: {engine}")
     if language not in {"eng", "kan", "eng+kan"}:
         raise OCRProcessingError(f"Unsupported OCR language: {language}")
-    pages, is_pdf, page_count = _document_pages(path)
     page_texts = []
     used_engines = []
     warnings = []
-    for page_number, page in enumerate(pages, start=1):
+    rendered_page_numbers: list[int] = []
+
+    def record_page_error(page_number: int, message: str) -> None:
+        warnings.append(message)
+        page_texts.append(f"--- Page {page_number} ---\n[Page could not be rendered]")
+
+    pages, is_pdf, page_count = _document_pages(
+        path,
+        on_page_error=record_page_error,
+        rendered_page_numbers=rendered_page_numbers,
+    )
+    for page, page_number in zip(pages, rendered_page_numbers):
         text, used_engine, page_warnings = _run_page(page, engine, language)
         if text:
             used_engines.append(used_engine)
@@ -349,7 +375,7 @@ def extract_local_fallback(
     handwritten: bool = False,
 ) -> OCRTextResult:
     result = extract_document_text(path, "paddle", language)
-    if not handwritten or language != "eng":
+    if not handwritten or language == "kan":
         return result
 
     trocr_result = extract_document_text(path, "trocr", language)

@@ -18,7 +18,8 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from ..models import Receipt, ReceiptExtraction
+from ..models import Receipt, ReceiptExtraction, Transaction
+from .document_service import append_source_pdf
 from .gemini_service import infer_section
 
 
@@ -515,6 +516,8 @@ def consolidated_receipt_pdf(
     documents: list[tuple[Receipt, ReceiptExtraction | None]],
     batch_title: str | None = None,
     include_raw_text: bool = False,
+    batch_id: str | None = None,
+    source_pdf_path: Path | None = None,
 ) -> BytesIO:
     output = BytesIO()
     report_title = (batch_title or "").strip() or "Consolidated Receipt Report"
@@ -561,9 +564,6 @@ def consolidated_receipt_pdf(
 
     processed_count = 0
     failed_count = 0
-    combined_total = Decimal("0")
-    missing_amount_count = 0
-    category_stats: dict[str, dict[str, Decimal | int]] = {}
     batch_rows = [[
         Paragraph("#", body),
         Paragraph("Receipt", body),
@@ -580,21 +580,8 @@ def consolidated_receipt_pdf(
         else:
             failed_count += 1
         amount, _is_confirmed = _consolidated_receipt_amount(extraction)
-        if amount is not None:
-            combined_total += amount
-        else:
-            missing_amount_count += 1
 
         category_label = _receipt_category_label(receipt, extraction)
-        bucket = category_stats.setdefault(
-            category_label,
-            {"count": 0, "processed": 0, "total": Decimal("0")},
-        )
-        bucket["count"] = int(bucket["count"]) + 1
-        if is_processed:
-            bucket["processed"] = int(bucket["processed"]) + 1
-        if amount is not None:
-            bucket["total"] = Decimal(bucket["total"]) + amount
 
         fields = _normalized_fields(extraction) if extraction is not None else []
         merchant = _field_lookup(fields, "merchant_name", "payer_name") or "—"
@@ -616,14 +603,13 @@ def consolidated_receipt_pdf(
             f"Failed / incomplete: {failed_count}",
             body,
         ),
-        Paragraph(
-            f"Combined expenditure: {combined_total:.2f}"
-            + (f" ({missing_amount_count} receipt(s) without parsed total)" if missing_amount_count else ""),
-            body,
-        ),
+    ]
+    if batch_id:
+        story.append(Paragraph(f"Batch ID: {escape(batch_id)}", body))
+    story.extend([
         Spacer(1, 12),
         Paragraph("Batch Processing Overview", heading_style),
-    ]
+    ])
 
     overview_table = Table(batch_rows, colWidths=[24, 155, 115, 85, 80, 60], repeatRows=1, hAlign="LEFT")
     overview_table.setStyle(TableStyle([
@@ -637,39 +623,7 @@ def consolidated_receipt_pdf(
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
-    story.extend([overview_table, Spacer(1, 14), Paragraph("Category-wise Expenditure Summary", heading_style)])
-
-    category_rows = [[
-        Paragraph("Category", body),
-        Paragraph("Receipts", body),
-        Paragraph("Processed", body),
-        Paragraph("Expenditure", body),
-        Paragraph("Share", body),
-    ]]
-    for category_name in sorted(category_stats, key=lambda name: (-Decimal(category_stats[name]["total"]), name.casefold())):
-        stat = category_stats[category_name]
-        cat_total = Decimal(stat["total"])
-        share = (cat_total / combined_total * Decimal("100")) if combined_total > 0 else Decimal("0")
-        category_rows.append([
-            Paragraph(escape(category_name), body),
-            Paragraph(str(stat["count"]), body),
-            Paragraph(str(stat["processed"]), body),
-            Paragraph(f"{cat_total:.2f}", body),
-            Paragraph(f"{share:.1f}%", body),
-        ])
-    category_table = Table(category_rows, colWidths=[185, 70, 75, 110, 79], repeatRows=1, hAlign="LEFT")
-    category_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f3b73")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, -1), font_name),
-        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d8deea")),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-        ("TOPPADDING", (0, 0), (-1, -1), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-    ]))
-    story.append(category_table)
+    story.extend([overview_table, Spacer(1, 14)])
 
     for idx, (receipt, extraction) in enumerate(documents, start=1):
         story.append(PageBreak())
@@ -771,6 +725,14 @@ def consolidated_receipt_pdf(
             raw_text = escape(extraction.raw_text or "").replace("\n", "<br/>")
             story.extend([Paragraph(raw_text or "No text captured.", body), Spacer(1, 8)])
 
+    if source_pdf_path is not None:
+        story.extend([
+            PageBreak(),
+            Paragraph("Appendix: Original Receipt Pages", title_style),
+            Paragraph("Pages below are the original selected files in their upload order.", body),
+        ])
     document.build(story)
     output.seek(0)
+    if source_pdf_path is not None:
+        return append_source_pdf(output, source_pdf_path)
     return output

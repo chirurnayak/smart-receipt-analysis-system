@@ -27,6 +27,7 @@ import {
   listCategories,
   listTransactions,
   updateTransaction,
+  updateGeminiOcrPreference,
   type CategoryAnalytics,
   type AnalyticsSummary,
   type PaymentMethodSummary,
@@ -270,6 +271,18 @@ function App() {
     setSelectedReceiptForReview(receiptId)
     setActivePage('OCR Review')
     closeTransactionForm()
+  }
+
+  async function changeGeminiOcrPreference(enabled: boolean) {
+    setActionLoading('gemini-preference')
+    setError('')
+    try {
+      setUser(await updateGeminiOcrPreference(enabled))
+    } catch (preferenceError) {
+      setError(getErrorMessage(preferenceError, 'Could not update the cloud OCR preference.'))
+    } finally {
+      setActionLoading('')
+    }
   }
 
   async function applyReceiptFilters() {
@@ -577,6 +590,9 @@ function App() {
           {activePage === 'Upload Receipt' ? (
             <BulkUploadPanel
               categories={categories}
+              geminiOcrEnabled={user.gemini_ocr_enabled}
+              preferenceSaving={actionLoading === 'gemini-preference'}
+              onGeminiOcrPreferenceChange={changeGeminiOcrPreference}
               onProcessed={() => setRefreshVersion(value => value + 1)}
               onReviewReceipt={openReceiptReview}
             />

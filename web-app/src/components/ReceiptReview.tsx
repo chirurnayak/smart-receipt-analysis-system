@@ -16,7 +16,6 @@ import {
   type ExtractedField,
   type ExtractionFieldDefinition,
   type ExtractionTemplate,
-  type OcrEngine,
   type OcrLanguage,
   type OcrResult,
   type Receipt,
@@ -70,8 +69,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
   const [fields, setFields] = useState<ExtractedField[]>([])
   const [items, setItems] = useState<ReceiptLineItem[]>([])
   const [result, setResult] = useState<OcrResult | null>(null)
-  const [engine, setEngine] = useState<OcrEngine>('gemini')
-  const [geminiConsent, setGeminiConsent] = useState(false)
   const [language, setLanguage] = useState<OcrLanguage>('eng+kan')
   const [previewUrl, setPreviewUrl] = useState('')
   const [includeRawText, setIncludeRawText] = useState(false)
@@ -163,7 +160,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
   function chooseReceipt(value: string) {
     const nextId = value ? Number(value) : null
     setReceiptId(nextId)
-    setGeminiConsent(false)
     onReceiptSelected(nextId)
   }
 
@@ -173,7 +169,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
     if (!nextTemplate) return
     const previousValues = new Map(fields.map(field => [field.key, field]))
     setTemplateId(nextId)
-    setGeminiConsent(false)
     setFields(nextTemplate.fields.filter(field => field.enabled).map(field => {
       const current = previousValues.get(field.key)
       return current || {
@@ -209,7 +204,7 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
     setWorking('ocr')
     setError('')
     try {
-      const data = await scanReceipt(receiptId, engine, language, templateId, geminiConsent)
+      const data = await scanReceipt(receiptId, language, templateId)
       setResult(data)
       setFields(data.fields)
       setItems(data.items)
@@ -217,7 +212,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
       setError(getErrorMessage(requestError, 'OCR processing failed.'))
     } finally {
       setWorking('')
-      if (engine === 'gemini') setGeminiConsent(false)
     }
   }
 
@@ -260,7 +254,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
   }
 
   function editTemplateField(index: number, changes: Partial<ExtractionFieldDefinition>) {
-    setGeminiConsent(false)
     setTemplateFields(current => current.map((field, fieldIndex) =>
       fieldIndex === index ? { ...field, ...changes } : field,
     ))
@@ -306,7 +299,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
 
   async function createTemplate() {
     setTemplateLoading(true)
-    setGeminiConsent(false)
     setError('')
     try {
       const fieldsToCopy = templateFields.length > 0 ? templateFields : []
@@ -327,7 +319,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
   async function removeTemplate() {
     if (templateId === null || templates.length <= 1) return
     setTemplateLoading(true)
-    setGeminiConsent(false)
     setError('')
     try {
       await deleteExtractionTemplate(templateId)
@@ -557,18 +548,6 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
             </div>
             <div className="receipt-workspace-toolbar">
               <label className="form-field">
-                <span>OCR engine</span>
-                <select value={engine} onChange={event => {
-                  setEngine(event.target.value as OcrEngine)
-                  setGeminiConsent(false)
-                }}>
-                  <option value="gemini">Gemini · visual extraction (Google cloud)</option>
-                  <option value="tesseract">Tesseract · printed text</option>
-                  <option value="paddle">PaddleOCR · printed text</option>
-                  <option value="trocr">TrOCR · English handwriting</option>
-                </select>
-              </label>
-              <label className="form-field">
                 <span>OCR language</span>
                 <select value={language} onChange={event => setLanguage(event.target.value as OcrLanguage)}>
                   <option value="eng+kan">English + Kannada</option>
@@ -577,26 +556,9 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                 </select>
               </label>
             </div>
-            {engine === 'gemini' && (
-              <div className="gemini-consent">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={geminiConsent}
-                    onChange={event => setGeminiConsent(event.target.checked)}
-                  />
-                  I agree to send this original document and selected field definitions to Google for processing.
-                </label>
-                <p>
-                  The document is sent only when Gemini is selected and this box is checked. Choose a local OCR
-                  engine to keep processing on this computer.
-                </p>
-              </div>
-            )}
-            <button className="primary-button" type="button" onClick={runOcr} disabled={working !== '' || templateId === null || (engine === 'gemini' && !geminiConsent)}>
+            <button className="primary-button" type="button" onClick={runOcr} disabled={working !== '' || templateId === null}>
               {working === 'ocr' ? 'Processing…' : 'Run OCR / re-extract'}
             </button>
-            {result?.engine && <p className="notice">Engine used: {result.engine}</p>}
             {result?.warnings.map((warning, index) => (
               <p className="review-warning" role="status" key={`${warning}-${index}`}>{warning}</p>
             ))}

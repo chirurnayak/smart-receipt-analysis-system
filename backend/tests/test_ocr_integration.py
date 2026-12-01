@@ -1,14 +1,36 @@
 import base64
+from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from PIL import Image
+from pypdf import PdfReader
 
 from app.services import ocr_service
 from app.services.extraction_service import extract_configured_fields, extract_line_items
 from app.services import gemini_service
 from app.services.gemini_service import GeminiProcessingError, normalize_response
 from app.services.ocr_service import OCRTextResult
+
+
+def _png_bytes(color=(220, 230, 240)):
+    output = BytesIO()
+    Image.new("RGB", (24, 16), color).save(output, format="PNG")
+    return output.getvalue()
+
+
+def _pdf_bytes(*page_texts):
+    from reportlab.pdfgen import canvas
+
+    output = BytesIO()
+    pdf = canvas.Canvas(output, pagesize=(300, 240))
+    for page_text in page_texts:
+        pdf.drawString(30, 180, page_text)
+        pdf.showPage()
+    pdf.save()
+    return output.getvalue()
 
 
 def test_custom_fields_ambiguous_values_and_multiple_items():
@@ -264,13 +286,20 @@ def test_gemini_api_key_is_read_only_from_backend_env_file(monkeypatch):
     assert gemini_service._api_key() is None
 
 
-def test_gemini_scan_requires_explicit_consent(client, auth_headers, monkeypatch):
+def test_gemini_disabled_preference_uses_local_even_with_legacy_engine_param(
+    client, auth_headers, monkeypatch
+):
     from app.routes import ocr as ocr_route
 
     monkeypatch.setattr(
         ocr_route,
         "extract_with_gemini",
         lambda *_args: (_ for _ in ()).throw(AssertionError("Gemini must not be called")),
+    )
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_document_text",
+        lambda *_args: OCRTextResult("Grand total: 4.00", "tesseract", [], 1),
     )
     uploaded = client.post(
         "/api/v1/receipts",
@@ -284,12 +313,20 @@ def test_gemini_scan_requires_explicit_consent(client, auth_headers, monkeypatch
         headers=auth_headers,
     )
 
-    assert response.status_code == 400
-    assert "Explicit consent" in response.json()["detail"]
+    assert response.status_code == 200
+    assert response.json()["engine"] == "tesseract"
+    assert client.get("/api/v1/users/me", headers=auth_headers).json()["gemini_ocr_enabled"] is False
 
 
 def test_gemini_api_failure_uses_local_ocr_fallback(client, auth_headers, monkeypatch):
     from app.routes import ocr as ocr_route
+
+    preference = client.patch(
+        "/api/v1/users/me",
+        headers=auth_headers,
+        json={"gemini_ocr_enabled": True},
+    )
+    assert preference.status_code == 200
 
     def fail_gemini(*_args):
         raise GeminiProcessingError("rate_limited")
@@ -297,7 +334,7 @@ def test_gemini_api_failure_uses_local_ocr_fallback(client, auth_headers, monkey
     monkeypatch.setattr(ocr_route, "extract_with_gemini", fail_gemini)
     monkeypatch.setattr(
         ocr_route,
-        "extract_local_fallback",
+        "extract_document_text",
         lambda *_args, **_kwargs: OCRTextResult(
             "Grand total: 4.00",
             "tesseract",
@@ -342,6 +379,13 @@ def test_empty_gemini_response_is_invalid_and_does_not_count_as_extraction():
 
 def test_gemini_scan_persists_custom_fields_and_items_for_refresh(client, auth_headers, monkeypatch):
     from app.routes import ocr as ocr_route
+
+    preference = client.patch(
+        "/api/v1/users/me",
+        headers=auth_headers,
+        json={"gemini_ocr_enabled": True},
+    )
+    assert preference.status_code == 200
 
     template = client.post(
         "/api/v1/ocr/templates",
@@ -721,8 +765,8 @@ def test_bulk_upload_consolidated_pdf_with_batches_and_partial_failures(
         "/api/v1/receipts/bulk",
         headers=auth_headers,
         files=[
-            ("files", ("batch2_a.png", b"img-a", "image/png")),
-            ("files", ("batch2_b.png", b"img-b", "image/png")),
+            ("files", ("batch2_a.png", _png_bytes((200, 30, 30)), "image/png")),
+            ("files", ("batch2_b.png", _png_bytes((30, 200, 30)), "image/png")),
         ],
     )
     assert bulk_2.status_code == 201
@@ -782,7 +826,7 @@ def test_bulk_upload_consolidated_pdf_with_batches_and_partial_failures(
     bulk_5 = client.post(
         "/api/v1/receipts/bulk",
         headers=auth_headers,
-        files=[("files", (f"batch5_{i}.png", f"img-{i}".encode(), "image/png")) for i in range(5)],
+        files=[("files", (f"batch5_{i}.png", _png_bytes((i * 20, 50, 180)), "image/png")) for i in range(5)],
     )
     assert bulk_5.status_code == 201
     ids_5 = [r["id"] for r in bulk_5.json()]
@@ -819,7 +863,7 @@ def test_bulk_upload_consolidated_pdf_with_batches_and_partial_failures(
     bulk_10 = client.post(
         "/api/v1/receipts/bulk",
         headers=auth_headers,
-        files=[("files", (f"batch10_{i}.png", f"img10-{i}".encode(), "image/png")) for i in range(10)],
+        files=[("files", (f"batch10_{i}.png", _png_bytes((i * 15, 80, 120)), "image/png")) for i in range(10)],
     )
     assert bulk_10.status_code == 201
     ids_10 = [r["id"] for r in bulk_10.json()]
@@ -839,3 +883,153 @@ def test_bulk_upload_consolidated_pdf_with_batches_and_partial_failures(
     )
     assert pdf_10.status_code == 200
     assert pdf_10.content.startswith(b"%PDF")
+
+
+@pytest.mark.parametrize("file_count", [1, 3, 5])
+def test_bulk_image_upload_creates_one_ordered_batch_pdf(client, auth_headers, file_count):
+    from app.database import SessionLocal
+    from app.models import ReceiptBatch
+
+    response = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[
+            ("files", (f"ordered-{index}.png", _png_bytes((index * 30, 70, 160)), "image/png"))
+            for index in range(file_count)
+        ],
+    )
+
+    assert response.status_code == 201
+    receipts = response.json()
+    batch_id = receipts[0]["batch_id"]
+    assert len(receipts) == file_count
+    assert [receipt["batch_order"] for receipt in receipts] == list(range(file_count))
+    assert all(receipt["batch_id"] == batch_id for receipt in receipts)
+
+    db = SessionLocal()
+    try:
+        batch = db.get(ReceiptBatch, batch_id)
+        assert batch is not None
+        assert len(PdfReader(batch.source_pdf_path).pages) == file_count
+        stored_receipts = [receipt for receipt in batch.receipts]
+        assert len(stored_receipts) == file_count
+        assert all(Path(receipt.file_path).is_file() for receipt in stored_receipts)
+    finally:
+        db.close()
+
+    details = client.get(f"/api/v1/ocr/batches/{batch_id}", headers=auth_headers)
+    assert details.status_code == 200
+    assert [item["receipt"]["original_filename"] for item in details.json()["receipts"]] == [
+        f"ordered-{index}.png" for index in range(file_count)
+    ]
+
+
+def test_mixed_pdf_and_image_upload_preserves_pages_order_and_originals(client, auth_headers):
+    from app.database import SessionLocal
+    from app.models import ReceiptBatch
+
+    response = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[
+            ("files", ("first.pdf", _pdf_bytes("FIRST PAGE 1", "FIRST PAGE 2"), "application/pdf")),
+            ("files", ("middle.png", _png_bytes((10, 200, 80)), "image/png")),
+            ("files", ("last.pdf", _pdf_bytes("LAST PAGE"), "application/pdf")),
+        ],
+    )
+
+    assert response.status_code == 201
+    receipts = response.json()
+    assert [receipt["batch_order"] for receipt in receipts] == [0, 1, 2]
+    db = SessionLocal()
+    try:
+        batch = db.get(ReceiptBatch, receipts[0]["batch_id"])
+        pages = PdfReader(batch.source_pdf_path).pages
+        assert len(pages) == 4
+        assert "FIRST PAGE 1" in pages[0].extract_text()
+        assert "FIRST PAGE 2" in pages[1].extract_text()
+        assert "LAST PAGE" in pages[3].extract_text()
+        assert all(Path(receipt.file_path).is_file() for receipt in batch.receipts)
+    finally:
+        db.close()
+
+
+def test_batch_ocr_keeps_partial_results_and_persists_consolidated_pdf(
+    client, auth_headers, monkeypatch
+):
+    from app.database import SessionLocal
+    from app.models import ReceiptBatch, ReceiptExtraction
+    from app.routes import ocr as ocr_route
+    from app.services.ocr_service import OCRProcessingError
+
+    uploaded = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[
+            ("files", ("success.png", _png_bytes((30, 80, 190)), "image/png")),
+            ("files", ("failure.png", _png_bytes((190, 80, 30)), "image/png")),
+        ],
+    )
+    assert uploaded.status_code == 201
+    receipts = uploaded.json()
+    batch_id = receipts[0]["batch_id"]
+    calls = 0
+
+    def fake_local_ocr(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OCRProcessingError("Simulated page extraction failure")
+        return OCRTextResult("Merchant: Corner Shop\nGrand total: 4.00", "tesseract", [], 1)
+
+    monkeypatch.setattr(ocr_route, "extract_document_text", fake_local_ocr)
+    processed = client.post(f"/api/v1/ocr/batches/{batch_id}", headers=auth_headers)
+
+    assert processed.status_code == 200
+    data = processed.json()
+    assert data["processing_status"] == "partial"
+    assert [item["receipt_id"] for item in data["results"]] == [receipt["id"] for receipt in receipts]
+    assert [item["processing_status"] for item in data["results"]] == ["processed", "failed"]
+
+    details = client.get(f"/api/v1/ocr/batches/{batch_id}", headers=auth_headers)
+    assert details.status_code == 200
+    assert details.json()["receipts"][0]["extraction"]["extracted_text"].startswith("Merchant")
+    assert details.json()["receipts"][1]["extraction"] is None
+
+    exported = client.post(
+        "/api/v1/exports/receipts/consolidated-pdf",
+        headers=auth_headers,
+        json={"batch_id": batch_id, "include_raw_text": True},
+    )
+    assert exported.status_code == 200
+    report_pages = PdfReader(BytesIO(exported.content)).pages
+    assert len(report_pages) >= 3
+    report_text = "\n".join(page.extract_text() or "" for page in report_pages)
+    assert "Batch ID" in report_text
+    assert "Combined expenditure" not in report_text
+
+    db = SessionLocal()
+    try:
+        batch = db.get(ReceiptBatch, batch_id)
+        assert batch.processing_status == "partial"
+        assert Path(batch.source_pdf_path).is_file()
+        assert Path(batch.report_pdf_path).is_file()
+        assert db.query(ReceiptExtraction).filter(
+            ReceiptExtraction.receipt_id.in_([receipt["id"] for receipt in receipts])
+        ).count() == 1
+    finally:
+        db.close()
+
+
+def test_rotated_image_orientation_is_preserved_in_combined_pdf(tmp_path):
+    from app.services.document_service import combine_documents_to_pdf
+
+    image = Image.new("RGB", (20, 40), "white")
+    exif = Image.Exif()
+    exif[274] = 6
+    image_path = tmp_path / "rotated.jpg"
+    image.save(image_path, format="JPEG", exif=exif)
+
+    combined = combine_documents_to_pdf([image_path])
+    page = PdfReader(combined).pages[0]
+    assert float(page.mediabox.width) > float(page.mediabox.height)

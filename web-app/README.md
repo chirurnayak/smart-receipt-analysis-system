@@ -14,7 +14,7 @@ Copy-Item .env.example .env
 ```
 
 The default `VITE_API_BASE_URL` targets a local backend at
-`http://127.0.0.1:8000/api/v1`. Override it in `.env` when using a different API.
+`http://127.0.0.1:8001/api/v1`. Override it in `.env` when using a different API.
 The backend's `CORS_ORIGINS` must include the URL used to open this frontend.
 
 ## Run
