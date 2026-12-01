@@ -16,7 +16,12 @@ class UserOut(BaseModel):
     id: int
     name: str
     email: str
+    gemini_ocr_enabled: bool = False
     created_at: datetime
+
+
+class UserPreferencesUpdate(BaseModel):
+    gemini_ocr_enabled: bool
 
 
 class Token(BaseModel):
@@ -35,6 +40,8 @@ class ReceiptOut(BaseModel):
     original_filename: str
     upload_date: datetime
     processing_status: str
+    batch_id: str | None = None
+    batch_order: int | None = None
     category_id: int | None = None
     category_name: str | None = None
 
@@ -198,6 +205,33 @@ class OcrResult(BaseModel):
     message: str | None = None
 
 
+class OcrBatchResult(BaseModel):
+    batch_id: str
+    processing_status: str
+    results: list[OcrResult]
+
+
+class ReceiptBatchItemOut(BaseModel):
+    receipt: ReceiptOut
+    extraction: OcrResult | None = None
+
+
+class ReceiptBatchOut(BaseModel):
+    batch_id: str
+    processing_status: str
+    created_at: datetime
+    report_available: bool
+    receipts: list[ReceiptBatchItemOut]
+
+
+class ReceiptBatchSummary(BaseModel):
+    batch_id: str
+    processing_status: str
+    created_at: datetime
+    receipt_count: int
+    report_available: bool
+
+
 class SaveReceiptExtraction(BaseModel):
     fields: list[ExtractedField] = Field(max_length=100)
     items: list[ReceiptLineItemData] = Field(max_length=500)
@@ -251,12 +285,17 @@ class ReceiptExcelRequest(ReceiptPdfRequest):
 
 
 class ConsolidatedPdfRequest(BaseModel):
-    receipt_ids: list[int] = Field(min_length=1, max_length=200)
+    receipt_ids: list[int] | None = Field(default=None, min_length=1, max_length=200)
+    batch_id: str | None = Field(default=None, min_length=32, max_length=32)
     include_raw_text: bool = False
     batch_title: str | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
-    def unique_receipt_ids(self):
-        if len(self.receipt_ids) != len(set(self.receipt_ids)):
+    def validate_scope(self):
+        if self.batch_id and self.receipt_ids:
+            raise ValueError("Choose either a batch or receipt IDs")
+        if not self.batch_id and not self.receipt_ids:
+            raise ValueError("A batch ID or receipt IDs are required")
+        if self.receipt_ids and len(self.receipt_ids) != len(set(self.receipt_ids)):
             raise ValueError("Receipt IDs must be unique")
         return self

@@ -48,4 +48,11 @@ def auth_headers(client):
     })
     assert registered.status_code in (201, 409)
     assert login.status_code == 200
-    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    preference = client.patch(
+        "/api/v1/users/me",
+        headers=headers,
+        json={"gemini_ocr_enabled": False},
+    )
+    assert preference.status_code == 200
+    return headers

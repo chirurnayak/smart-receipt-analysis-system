@@ -47,15 +47,36 @@ def upgrade_schema(target_engine: Engine = engine) -> None:
     Base.metadata.create_all(bind=target_engine)
     if target_engine.dialect.name != "sqlite":
         return
-    columns = {column["name"] for column in inspect(target_engine).get_columns("receipts")}
-    if "category_id" not in columns:
-        with target_engine.begin() as connection:
+    inspector = inspect(target_engine)
+    receipt_columns = {column["name"] for column in inspector.get_columns("receipts")}
+    user_columns = {column["name"] for column in inspector.get_columns("users")}
+    with target_engine.begin() as connection:
+        if "category_id" not in receipt_columns:
             connection.execute(
                 text(
                     "ALTER TABLE receipts ADD COLUMN category_id INTEGER "
                     "REFERENCES categories(id) ON DELETE SET NULL"
                 )
             )
+        if "batch_id" not in receipt_columns:
             connection.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_receipts_category_id ON receipts(category_id)")
+                text(
+                    "ALTER TABLE receipts ADD COLUMN batch_id VARCHAR(32) "
+                    "REFERENCES receipt_batches(id) ON DELETE SET NULL"
+                )
             )
+        if "batch_order" not in receipt_columns:
+            connection.execute(text("ALTER TABLE receipts ADD COLUMN batch_order INTEGER"))
+        if "gemini_ocr_enabled" not in user_columns:
+            connection.execute(
+                text("ALTER TABLE users ADD COLUMN gemini_ocr_enabled BOOLEAN NOT NULL DEFAULT 0")
+            )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_receipts_category_id ON receipts(category_id)")
+        )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_receipts_batch_id ON receipts(batch_id)")
+        )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_receipt_batches_user_id ON receipt_batches(user_id)")
+        )

@@ -1,18 +1,20 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import {
   assignReceiptCategory,
-  downloadConsolidatedPdf,
+  generateBatchPdf,
   getErrorMessage,
+  getReceiptBatch,
   listExtractionTemplates,
+  listReceiptBatches,
+  saveConsolidatedPdf,
   saveReceiptExtraction,
-  scanReceipt,
-  uploadReceipt,
+  scanReceiptBatch,
   uploadReceiptsBulk,
   type ExtractedField,
   type ExtractionTemplate,
-  type OcrEngine,
   type OcrResult,
   type ReceiptCategory,
+  type ReceiptBatchSummary,
   type ReceiptLineItem,
 } from '../services/backend'
 
@@ -39,12 +41,24 @@ interface QueueItem {
 
 interface BulkUploadPanelProps {
   categories?: ReceiptCategory[]
+  geminiOcrEnabled: boolean
+  preferenceSaving: boolean
+  onGeminiOcrPreferenceChange: (enabled: boolean) => Promise<void>
   onProcessed: () => void
   onReviewReceipt: (receiptId: number) => void
 }
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024
 const ACCEPTED_EXTENSIONS = /\.(jpe?g|png|webp|pdf)$/i
+const ACTIVE_BATCH_KEY = 'receipt_active_batch_id'
+const PROCESSING_STAGES = [
+  'Uploading files',
+  'Preparing combined document',
+  'Extracting text',
+  'Organizing information',
+  'Generating final PDF',
+  'Completed',
+] as const
 
 const EXTRACTION_SECTIONS = [
   { key: 'merchant_information', title: 'A. Merchant Information' },
@@ -78,14 +92,23 @@ function findFieldValue(fields: ExtractedField[], ...keys: string[]): string {
   return match?.value?.trim() || ''
 }
 
-function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: BulkUploadPanelProps) {
+function BulkUploadPanel({
+  categories = [],
+  geminiOcrEnabled,
+  preferenceSaving,
+  onGeminiOcrPreferenceChange,
+  onProcessed,
+  onReviewReceipt,
+}: BulkUploadPanelProps) {
   const [queue, setQueue] = useState<QueueItem[]>([])
+  const [batchHistory, setBatchHistory] = useState<ReceiptBatchSummary[]>([])
   const [templates, setTemplates] = useState<ExtractionTemplate[]>([])
   const [templateId, setTemplateId] = useState('')
-  const [engine, setEngine] = useState<OcrEngine>('gemini')
-  const [consent, setConsent] = useState(false)
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null)
+  const [stage, setStage] = useState<number>(-1)
   const [processing, setProcessing] = useState(false)
   const [exportingPdf, setExportingPdf] = useState(false)
+  const [reportAvailable, setReportAvailable] = useState(false)
   const [batchTitle, setBatchTitle] = useState('')
   const [includeRawText, setIncludeRawText] = useState(false)
   const [dragging, setDragging] = useState(false)
@@ -93,6 +116,50 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
   const fileInput = useRef<HTMLInputElement>(null)
   const cameraInput = useRef<HTMLInputElement>(null)
   const queueRef = useRef<QueueItem[]>([])
+
+  const restoreBatch = useCallback(async (batchId: string) => {
+    try {
+      const batch = await getReceiptBatch(batchId)
+      queueRef.current.forEach(item => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      })
+      setQueue(batch.receipts.map(({ receipt, extraction }) => ({
+        id: `receipt:${receipt.id}`,
+        file: new File([], receipt.original_filename),
+        previewUrl: null,
+        status: receipt.processing_status === 'processed'
+          ? 'completed'
+          : receipt.processing_status === 'failed' ? 'failed' : 'pending',
+        progress: receipt.processing_status === 'uploaded' ? 0 : 100,
+        error: receipt.processing_status === 'failed' ? 'Extraction failed. Retry this batch to try again.' : '',
+        receiptId: receipt.id,
+        engine: extraction?.engine ?? null,
+        categoryId: receipt.category_id,
+        result: extraction,
+        fields: extraction?.fields ?? [],
+        items: extraction?.items ?? [],
+        dirty: false,
+        saving: false,
+        savedMessage: '',
+        expanded: false,
+      })))
+      setActiveBatchId(batchId)
+      localStorage.setItem(ACTIVE_BATCH_KEY, batchId)
+      setReportAvailable(batch.report_available)
+      setStage(batch.report_available ? 5 : -1)
+      setError('')
+    } catch (requestError) {
+      setError(getErrorMessage(requestError, 'Could not restore the saved receipt batch.'))
+    }
+  }, [])
+
+  const refreshBatchHistory = useCallback(async () => {
+    try {
+      setBatchHistory(await listReceiptBatches())
+    } catch (requestError) {
+      setError(getErrorMessage(requestError, 'Could not load saved receipt batches.'))
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -109,6 +176,14 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
       active = false
     }
   }, [])
+
+  useEffect(() => {
+    void refreshBatchHistory()
+    const savedBatchId = localStorage.getItem(ACTIVE_BATCH_KEY)
+    if (!savedBatchId) return
+    setActiveBatchId(savedBatchId)
+    void restoreBatch(savedBatchId)
+  }, [refreshBatchHistory, restoreBatch])
 
   useEffect(() => {
     queueRef.current = queue
@@ -165,6 +240,8 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
       return [...current, ...unique]
     })
     setError(rejected.length ? rejected.join('. ') : '')
+    setStage(-1)
+    setReportAvailable(false)
   }
 
   function removeFile(id: string) {
@@ -183,128 +260,98 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
 
   async function processQueue(selectedItems = queue.filter(item => item.status === 'pending' || item.status === 'failed')) {
     if (!selectedItems.length || processing) return
-    if (engine === 'gemini' && !consent) {
-      setError('Consent is required before receipt documents can be sent to Google Gemini.')
-      return
-    }
     setProcessing(true)
     setError('')
-
-    const receiptIdsByItemId = new Map<string, number>()
-    for (const item of selectedItems) {
-      if (item.receiptId !== null) {
-        receiptIdsByItemId.set(item.id, item.receiptId)
-      }
-    }
-
+    let batchId = activeBatchId
+    let extractionCompleted = false
+    const itemIdByReceiptId = new Map<number, string>()
+    queue.forEach(item => {
+      if (item.receiptId !== null) itemIdByReceiptId.set(item.receiptId, item.id)
+    })
     const itemsNeedingUpload = selectedItems.filter(item => item.receiptId === null)
-    if (itemsNeedingUpload.length > 0) {
-      const uploadIds = new Set(itemsNeedingUpload.map(item => item.id))
-      setQueue(current => current.map(row => (uploadIds.has(row.id)
-        ? { ...row, status: 'processing', progress: 8, error: '' }
-        : row)))
-
-      if (itemsNeedingUpload.length > 1) {
-        try {
-          const uploaded = await uploadReceiptsBulk(
-            itemsNeedingUpload.map(item => item.file),
-            percentage => {
-              setQueue(current => current.map(row => (uploadIds.has(row.id)
-                ? { ...row, progress: Math.max(row.progress, 8 + percentage) }
-                : row)))
-            },
-          )
-          itemsNeedingUpload.forEach((item, idx) => {
-            const receipt = uploaded[idx]
-            if (receipt) receiptIdsByItemId.set(item.id, receipt.id)
-          })
-          setQueue(current => current.map(row => {
-            const uploadedId = receiptIdsByItemId.get(row.id)
-            return uploadedId !== undefined
-              ? { ...row, receiptId: uploadedId, progress: Math.max(row.progress, 40) }
-              : row
-          }))
-          onProcessed()
-        } catch {
-          // Fall back to per-file upload so one bad file does not block the batch.
-        }
-      }
-    }
-
-    let nextIndex = 0
-    const worker = async () => {
-      while (nextIndex < selectedItems.length) {
-        const item = selectedItems[nextIndex]
-        nextIndex += 1
-        setQueue(current => current.map(row => row.id === item.id
-          ? { ...row, status: 'processing', progress: Math.max(row.progress, 15), error: '', savedMessage: '' }
+    try {
+      if (itemsNeedingUpload.length > 0) {
+        setStage(0)
+        const uploadIds = new Set(itemsNeedingUpload.map(item => item.id))
+        setQueue(current => current.map(row => uploadIds.has(row.id)
+          ? { ...row, status: 'processing', progress: 8, error: '' }
           : row))
-        try {
-          let receiptId = receiptIdsByItemId.get(item.id) ?? item.receiptId
-          if (receiptId === null) {
-            const receipt = await uploadReceipt(item.file, percentage => {
-              setQueue(current => current.map(row => row.id === item.id
-                ? { ...row, progress: Math.max(row.progress, 15 + percentage) }
-                : row))
-            })
-            receiptId = receipt.id
-            receiptIdsByItemId.set(item.id, receiptId)
-            setQueue(current => current.map(row => row.id === item.id
-              ? { ...row, receiptId, progress: Math.max(row.progress, 45) }
+        const uploaded = await uploadReceiptsBulk(
+          itemsNeedingUpload.map(item => item.file),
+          batchId,
+          percentage => {
+            if (percentage >= 30) setStage(1)
+            setQueue(current => current.map(row => uploadIds.has(row.id)
+              ? { ...row, progress: Math.max(row.progress, 8 + percentage) }
               : row))
-            onProcessed()
-          }
-          const result = await scanReceipt(
-            receiptId,
-            engine,
-            'eng+kan',
-            templateId ? Number(templateId) : undefined,
-            engine === 'gemini' && consent,
-          )
-          if (result.processing_status !== 'processed') {
-            setQueue(current => current.map(row => row.id === item.id
-              ? {
-                ...row,
-                status: 'failed',
-                progress: 100,
-                engine: result.engine,
-                result,
-                fields: result.fields,
-                items: result.items,
-                dirty: false,
-                error: result.message || 'No usable receipt data was extracted.',
-              }
-              : row))
-            continue
-          }
-          setQueue(current => current.map(row => row.id === item.id
-            ? {
-              ...row,
-              status: 'completed',
-              progress: 100,
-              engine: result.engine,
-              result,
-              fields: result.fields,
-              items: result.items,
-              dirty: false,
-              error: '',
-            }
-            : row))
-        } catch (requestError) {
-          setQueue(current => current.map(row => row.id === item.id
-            ? {
-              ...row,
-              status: 'failed',
-              progress: 100,
-              error: getErrorMessage(requestError, 'Upload or OCR processing failed.'),
-            }
-            : row))
+          },
+        )
+        if (uploaded.length !== itemsNeedingUpload.length || !uploaded[0]?.batch_id) {
+          throw new Error('The server did not return a complete receipt batch.')
         }
+        batchId = uploaded[0].batch_id
+        if (uploaded.some(receipt => receipt.batch_id !== batchId)) {
+          throw new Error('The server returned receipts from different batches.')
+        }
+        uploaded.forEach((receipt, index) => {
+          const item = itemsNeedingUpload[index]
+          if (item) itemIdByReceiptId.set(receipt.id, item.id)
+        })
+        setQueue(current => current.map(row => {
+          const itemIndex = itemsNeedingUpload.findIndex(item => item.id === row.id)
+          const receipt = itemIndex >= 0 ? uploaded[itemIndex] : undefined
+          return receipt
+            ? { ...row, receiptId: receipt.id, progress: Math.max(row.progress, 40) }
+            : row
+        }))
+        setActiveBatchId(batchId)
+        localStorage.setItem(ACTIVE_BATCH_KEY, batchId)
+        void refreshBatchHistory()
+        onProcessed()
       }
+
+      if (!batchId) throw new Error('Select at least one receipt before processing.')
+      setStage(2)
+      const batchResult = await scanReceiptBatch(batchId, templateId ? Number(templateId) : undefined)
+      extractionCompleted = true
+      setQueue(current => current.map(row => {
+        const result = row.receiptId === null
+          ? undefined
+          : batchResult.results.find(candidate => candidate.receipt_id === row.receiptId)
+        if (!result) return row
+        const completed = result.processing_status === 'processed'
+        return {
+          ...row,
+          status: completed ? 'completed' : 'failed',
+          progress: 100,
+          engine: result.engine,
+          result,
+          fields: result.fields,
+          items: result.items,
+          dirty: false,
+          error: completed ? '' : result.message || result.warnings.join(' ') || 'No usable receipt data was extracted.',
+        }
+      }))
+      setStage(3)
+      setStage(4)
+      const report = await generateBatchPdf(batchId, batchTitle.trim() || null, includeRawText)
+      setReportAvailable(true)
+      setError('')
+      setStage(5)
+      setReportAvailable(Boolean(report.blob.size))
+      void refreshBatchHistory()
+      onProcessed()
+    } catch (requestError) {
+      setError(getErrorMessage(requestError, 'Batch upload or processing failed.'))
+      if (!extractionCompleted) {
+        const selectedIds = new Set(selectedItems.map(item => item.id))
+        setQueue(current => current.map(row => selectedIds.has(row.id)
+          ? { ...row, status: 'failed', progress: 100 }
+          : row))
+      }
+    } finally {
+      setProcessing(false)
     }
-    await Promise.all(Array.from({ length: Math.min(2, selectedItems.length) }, worker))
-    setProcessing(false)
-    onProcessed()
   }
 
   function toggleExpanded(id: string) {
@@ -409,6 +456,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
           }
           : row
       )))
+      setReportAvailable(false)
       onProcessed()
       return true
     } catch (requestError) {
@@ -423,7 +471,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
 
   async function handleExportConsolidatedPdf() {
     const uploadedItems = queue.filter(item => item.receiptId !== null)
-    if (!uploadedItems.length || exportingPdf) return
+    if (!uploadedItems.length || !activeBatchId || exportingPdf) return
     setExportingPdf(true)
     setError('')
     try {
@@ -436,8 +484,10 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
           }
         }
       }
-      const receiptIds = uploadedItems.map(item => item.receiptId as number)
-      await downloadConsolidatedPdf(receiptIds, batchTitle.trim() || null, includeRawText)
+      const report = await generateBatchPdf(activeBatchId, batchTitle.trim() || null, includeRawText)
+      setReportAvailable(true)
+      void refreshBatchHistory()
+      saveConsolidatedPdf(report.blob, report.filename)
     } catch (exportError) {
       setError(getErrorMessage(exportError, 'Could not generate consolidated PDF report.'))
     } finally {
@@ -457,7 +507,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
       <div className="section-heading">
         <div>
           <h2>Upload Receipts</h2>
-          <p>Choose multiple images or PDFs. Each document is uploaded, processed independently, and can be edited before exporting a consolidated PDF.</p>
+          <p>Select multiple receipt images or PDFs, review them together, then process the complete batch into one consolidated report.</p>
         </div>
       </div>
 
@@ -475,6 +525,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
           type="file"
           accept=".jpg,.jpeg,.png,.webp,.pdf"
           multiple
+          disabled={processing}
           onChange={event => {
             if (event.target.files) addFiles(event.target.files)
             event.target.value = ''
@@ -487,10 +538,10 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
       </label>
 
       <div className="bulk-source-actions">
-        <button className="secondary-button" type="button" onClick={() => fileInput.current?.click()}>
+        <button className="secondary-button" type="button" disabled={processing} onClick={() => fileInput.current?.click()}>
           Browse files
         </button>
-        <button className="secondary-button" type="button" onClick={() => cameraInput.current?.click()}>
+        <button className="secondary-button" type="button" disabled={processing} onClick={() => cameraInput.current?.click()}>
           Camera
         </button>
         <input
@@ -500,6 +551,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
           accept="image/*"
           capture="environment"
           multiple
+          disabled={processing}
           onChange={event => {
             if (event.target.files) addFiles(event.target.files)
             event.target.value = ''
@@ -507,11 +559,19 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
           aria-label="Capture receipt with camera"
         />
         <label className="engine-choice">
-          OCR engine
-          <select value={engine} onChange={event => setEngine(event.target.value as OcrEngine)}>
-            <option value="gemini">Gemini (cloud, with consent)</option>
-            <option value="tesseract">Tesseract (local)</option>
-            <option value="paddle">PaddleOCR (local)</option>
+          Saved batches
+          <select
+            value={batchHistory.some(batch => batch.batch_id === activeBatchId) ? activeBatchId ?? '' : ''}
+            onChange={event => {
+              if (event.target.value) void restoreBatch(event.target.value)
+            }}
+          >
+            <option value="">Select a saved batch</option>
+            {batchHistory.map(batch => (
+              <option key={batch.batch_id} value={batch.batch_id}>
+                {new Date(batch.created_at).toLocaleString()} · {batch.receipt_count} receipt(s) · {batch.processing_status}
+              </option>
+            ))}
           </select>
         </label>
         <label className="engine-choice">
@@ -527,16 +587,33 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
         Camera access depends on your mobile browser and device permissions. If capture is unavailable or denied, use Browse files.
       </p>
 
-      {engine === 'gemini' && (
-        <label className="cloud-consent">
-          <input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} />
-          I consent to sending these selected receipts to Google Gemini for OCR and extraction.
-        </label>
-      )}
+      <label className="cloud-consent">
+        <input
+          type="checkbox"
+          checked={geminiOcrEnabled}
+          disabled={processing || preferenceSaving}
+          onChange={event => void onGeminiOcrPreferenceChange(event.target.checked)}
+        />
+        Enable automatic Gemini cloud OCR
+      </label>
+      <p className="notice">
+        When enabled, receipt documents are sent to Google's Gemini API for OCR. Turn this off to use local OCR engines.
+      </p>
       {error && <div className="app-alert" role="alert">{error}</div>}
 
       {queue.length > 0 && (
         <>
+          <div className="batch-progress" role="status" aria-live="polite">
+            <strong>{stage >= 0 ? PROCESSING_STAGES[stage] : 'Batch ready'}</strong>
+            {reportAvailable && <span>Consolidated report is ready to download.</span>}
+            <ol>
+              {PROCESSING_STAGES.map((label, index) => (
+                <li key={label} aria-current={index === stage ? 'step' : undefined}>
+                  {index < stage ? '✓ ' : ''}{label}
+                </li>
+              ))}
+            </ol>
+          </div>
           <div className="batch-progress">
             <span>{overallProgress}% overall · {completed} successful · {failed} failed · {queue.length - completed - failed} pending</span>
             <progress value={overallProgress} max="100">{overallProgress}%</progress>
@@ -557,8 +634,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
                     <div className="upload-file-details">
                       <strong title={item.file.name}>{item.file.name}</strong>
                       <span>
-                        {(item.file.size / 1024).toFixed(1)} KB · {item.status}
-                        {item.engine ? ` · ${item.engine}` : ''}
+                        {item.file.size ? `${(item.file.size / 1024).toFixed(1)} KB` : 'Saved file'} · {item.status}
                         {merchant ? ` · ${merchant}` : ''}
                         {receiptDate ? ` · ${receiptDate}` : ''}
                         {total ? ` · Total: ${total}` : ''}
@@ -595,7 +671,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
                         Retry
                       </button>
                     )}
-                    {item.status !== 'processing' && (
+                    {item.receiptId === null && item.status !== 'processing' && (
                       <button className="text-button danger-text" type="button" onClick={() => removeFile(item.id)}>
                         Remove
                       </button>
@@ -739,9 +815,13 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
                   if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
                 })
                 setQueue([])
+                setActiveBatchId(null)
+                localStorage.removeItem(ACTIVE_BATCH_KEY)
+                setReportAvailable(false)
+                setStage(-1)
               }}
             >
-              Clear queue
+              Start new batch
             </button>
             <button
               className="primary-button"
@@ -776,7 +856,7 @@ function BulkUploadPanel({ categories = [], onProcessed, onReviewReceipt }: Bulk
                 disabled={processing || exportingPdf}
                 onClick={() => void handleExportConsolidatedPdf()}
               >
-                {exportingPdf ? 'Generating PDF…' : `↓ Consolidated PDF (${uploadedCount})`}
+                {exportingPdf ? 'Generating PDF…' : `DOWNLOAD CONSOLIDATED PDF (${uploadedCount})`}
               </button>
             </div>
           )}

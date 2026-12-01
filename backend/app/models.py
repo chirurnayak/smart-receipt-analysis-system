@@ -14,9 +14,11 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
+    gemini_ocr_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     receipts = relationship("Receipt", back_populates="user", cascade="all, delete-orphan")
+    receipt_batches = relationship("ReceiptBatch", back_populates="user", cascade="all, delete-orphan")
     transactions = relationship("Transaction", back_populates="user", cascade="all, delete-orphan")
     extraction_templates = relationship(
         "ExtractionTemplate", back_populates="user", cascade="all, delete-orphan"
@@ -38,6 +40,21 @@ class Category(Base):
     receipts = relationship("Receipt", back_populates="category")
 
 
+class ReceiptBatch(Base):
+    __tablename__ = "receipt_batches"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    processing_status: Mapped[str] = mapped_column(String(40), default="uploaded", nullable=False)
+    source_pdf_path: Mapped[str] = mapped_column(Text, nullable=False)
+    report_pdf_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    report_title: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    user = relationship("User", back_populates="receipt_batches")
+    receipts = relationship("Receipt", back_populates="batch")
+
+
 class Receipt(Base):
     __tablename__ = "receipts"
 
@@ -48,11 +65,16 @@ class Receipt(Base):
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
     upload_date: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     processing_status: Mapped[str] = mapped_column(String(50), default="uploaded")
+    batch_id: Mapped[str | None] = mapped_column(
+        ForeignKey("receipt_batches.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    batch_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
     category_id: Mapped[int | None] = mapped_column(
         ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
     user = relationship("User", back_populates="receipts")
+    batch = relationship("ReceiptBatch", back_populates="receipts")
     category = relationship("Category", back_populates="receipts")
     transactions = relationship("Transaction", back_populates="receipt")
     extraction = relationship(

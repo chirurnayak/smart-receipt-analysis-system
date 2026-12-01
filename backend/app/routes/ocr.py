@@ -13,6 +13,7 @@ from ..database import get_db
 from ..models import (
     ExtractionTemplate,
     Receipt,
+    ReceiptBatch,
     ReceiptExtraction,
     ReceiptLineItem,
     Transaction,
@@ -23,8 +24,11 @@ from ..schemas import (
     ExtractionTemplateCreate,
     ExtractionTemplateOut,
     ExtractionTemplateUpdate,
+    OcrBatchResult,
     OcrField,
     OcrResult,
+    ReceiptBatchItemOut,
+    ReceiptBatchOut,
     ReceiptLineItemData,
     SaveReceiptExtraction,
 )
@@ -97,6 +101,19 @@ def _owned_receipt(receipt_id: int, db: Session, user: User) -> Receipt:
     if not receipt or receipt.user_id != user.id:
         raise HTTPException(status_code=404, detail="Receipt not found")
     return receipt
+
+
+def _owned_batch(batch_id: str, db: Session, user: User) -> ReceiptBatch:
+    batch = db.get(ReceiptBatch, batch_id)
+    if not batch or batch.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Receipt batch not found")
+    return batch
+
+
+def _local_extraction(path: Path, language: str, handwritten: bool):
+    if handwritten:
+        return extract_local_fallback(path, language, handwritten=True)
+    return extract_document_text(path, "paddle", language)
 
 
 def _line_item_data(item: ReceiptLineItem) -> ReceiptLineItemData:
@@ -257,73 +274,47 @@ def delete_extraction_template(
     db.commit()
 
 
-@router.post("/{receipt_id}", response_model=OcrResult)
-def scan_receipt(
-    receipt_id: int,
-    engine: Literal["gemini", "tesseract", "paddle", "trocr"] = Query(default="tesseract"),
-    language: Literal["eng", "kan", "eng+kan"] = Query(default="eng+kan"),
-    template_id: int | None = Query(default=None, gt=0),
-    consent: bool = Query(default=False),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    receipt = _owned_receipt(receipt_id, db, current_user)
+def _process_receipt(
+    receipt: Receipt,
+    template: ExtractionTemplate,
+    db: Session,
+    current_user: User,
+    language: str,
+) -> OcrResult:
     path = resolve_receipt_path(receipt.file_path)
     if not path.is_file():
         receipt.processing_status = "failed"
         db.commit()
-        raise HTTPException(status_code=404, detail="Receipt file not found")
+        raise OCRProcessingError("Receipt file not found")
 
-    template = _owned_template(template_id, db, current_user) if template_id else _default_template(db, current_user)
     definitions = _template_fields(template)
     warnings = []
-    try:
-        if engine == "gemini":
-            if not consent:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Explicit consent is required before sending this document to Google Gemini.",
-                )
-            try:
-                gemini_result = extract_with_gemini(
-                    path,
-                    definitions,
-                    template.document_type,
-                )
-                raw_text = gemini_result["raw_text"]
-                result_engine = "gemini"
-                fields = gemini_result["fields"]
-                items = gemini_result["items"]
-            except GeminiProcessingError as exc:
-                fallback_messages = {
-                    "not_configured": "Gemini is not configured; local OCR was used.",
-                    "sdk_unavailable": "The Gemini SDK is unavailable; local OCR was used.",
-                    "rate_limited": "Gemini quota or rate limit was reached; local OCR was used.",
-                    "timeout": "Gemini timed out or exceeded its processing deadline; local OCR was used.",
-                    "authentication_failed": "Gemini authentication failed; local OCR was used.",
-                    "invalid_response": "Gemini returned an invalid response; local OCR was used.",
-                    "unsupported_document": "Gemini does not support this file type; local OCR was used.",
-                    "request_failed": "Gemini processing failed; local OCR was used.",
-                }
-                base_msg = fallback_messages.get(exc.category, "Gemini processing failed; local OCR was used.")
-                detail = getattr(exc, "detail", None)
-                warnings.append(f"{base_msg} ({detail})" if detail else base_msg)
-                is_handwritten = any(
-                    term in template.document_type.casefold()
-                    for term in ("handwriting", "handwritten", "hand-written", "notes")
-                )
-                text_result = extract_local_fallback(path, language, handwritten=is_handwritten)
-                raw_text = text_result.raw_text
-                result_engine = text_result.engine
-                warnings.extend(text_result.warnings)
-                items = extract_line_items(raw_text)
-                fields = organize_extraction_sections(
-                    raw_text,
-                    extract_configured_fields(raw_text, definitions, line_items=items),
-                    items,
-                )
-        else:
-            text_result = extract_document_text(path, engine, language)
+    if current_user.gemini_ocr_enabled:
+        try:
+            gemini_result = extract_with_gemini(path, definitions, template.document_type)
+            raw_text = gemini_result["raw_text"]
+            result_engine = "gemini"
+            fields = gemini_result["fields"]
+            items = gemini_result["items"]
+        except GeminiProcessingError as exc:
+            fallback_messages = {
+                "not_configured": "Gemini is not configured; local OCR was used.",
+                "sdk_unavailable": "The Gemini SDK is unavailable; local OCR was used.",
+                "rate_limited": "Gemini quota or rate limit was reached; local OCR was used.",
+                "timeout": "Gemini timed out or exceeded its processing deadline; local OCR was used.",
+                "authentication_failed": "Gemini authentication failed; local OCR was used.",
+                "invalid_response": "Gemini returned an invalid response; local OCR was used.",
+                "unsupported_document": "Gemini does not support this file type; local OCR was used.",
+                "request_failed": "Gemini processing failed; local OCR was used.",
+            }
+            base_msg = fallback_messages.get(exc.category, "Gemini processing failed; local OCR was used.")
+            detail = getattr(exc, "detail", None)
+            warnings.append(f"{base_msg} ({detail})" if detail else base_msg)
+            handwritten = any(
+                term in template.document_type.casefold()
+                for term in ("handwriting", "handwritten", "hand-written", "notes")
+            )
+            text_result = _local_extraction(path, language, handwritten)
             raw_text = text_result.raw_text
             result_engine = text_result.engine
             warnings.extend(text_result.warnings)
@@ -333,13 +324,26 @@ def scan_receipt(
                 extract_configured_fields(raw_text, definitions, line_items=items),
                 items,
             )
-    except (OCRProcessingError, OSError) as exc:
-        receipt.processing_status = "failed"
-        db.commit()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    else:
+        handwritten = any(
+            term in template.document_type.casefold()
+            for term in ("handwriting", "handwritten", "hand-written", "notes")
+        )
+        text_result = _local_extraction(path, language, handwritten)
+        raw_text = text_result.raw_text
+        result_engine = text_result.engine
+        warnings.extend(text_result.warnings)
+        items = extract_line_items(raw_text)
+        fields = organize_extraction_sections(
+            raw_text,
+            extract_configured_fields(raw_text, definitions, line_items=items),
+            items,
+        )
 
+    usable_raw_text = re.sub(r"(?m)^--- Page \d+ ---\s*$", "", raw_text)
+    usable_raw_text = usable_raw_text.replace("[Page could not be rendered]", "").strip()
     has_usable_data = bool(
-        raw_text.strip()
+        usable_raw_text
         or items
         or any(field.get("value") and field["value"].strip() for field in fields)
     )
@@ -347,7 +351,7 @@ def scan_receipt(
         receipt.processing_status = "failed"
         db.commit()
         reason = "; ".join(warnings) if warnings else "No readable text could be extracted from this document."
-        raise HTTPException(status_code=422, detail=reason)
+        raise OCRProcessingError(reason)
 
     extraction = (
         db.query(ReceiptExtraction)
@@ -370,11 +374,130 @@ def scan_receipt(
     for position, item in enumerate(items):
         extraction.items.append(ReceiptLineItem(position=position, **item))
     receipt.processing_status = "processed"
+    if receipt.batch is not None:
+        receipt.batch.report_pdf_path = None
+        receipt.batch.report_title = None
     db.commit()
     db.refresh(extraction)
-
     return _stored_result(receipt, extraction).model_copy(
         update={"message": "Review and correct the extracted fields before saving."}
+    )
+
+
+@router.post("/{receipt_id}", response_model=OcrResult)
+def scan_receipt(
+    receipt_id: int,
+    engine: Literal["gemini", "tesseract", "paddle", "trocr"] | None = Query(default=None),
+    language: Literal["eng", "kan", "eng+kan"] = Query(default="eng+kan"),
+    template_id: int | None = Query(default=None, gt=0),
+    consent: bool | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    del engine, consent
+    receipt = _owned_receipt(receipt_id, db, current_user)
+    template = _owned_template(template_id, db, current_user) if template_id else _default_template(db, current_user)
+    try:
+        return _process_receipt(receipt, template, db, current_user, language)
+    except (OCRProcessingError, OSError) as exc:
+        receipt.processing_status = "failed"
+        db.commit()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/batches/{batch_id}", response_model=ReceiptBatchOut)
+def get_receipt_batch(
+    batch_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    batch = _owned_batch(batch_id, db, current_user)
+    receipts = (
+        db.query(Receipt)
+        .filter(Receipt.batch_id == batch.id, Receipt.user_id == current_user.id)
+        .order_by(Receipt.batch_order)
+        .all()
+    )
+    results = []
+    for receipt in receipts:
+        extraction = (
+            db.query(ReceiptExtraction)
+            .filter(
+                ReceiptExtraction.receipt_id == receipt.id,
+                ReceiptExtraction.user_id == current_user.id,
+            )
+            .first()
+        )
+        results.append(ReceiptBatchItemOut(
+            receipt=receipt,
+            extraction=_stored_result(receipt, extraction) if extraction else None,
+        ))
+    return ReceiptBatchOut(
+        batch_id=batch.id,
+        processing_status=batch.processing_status,
+        created_at=batch.created_at,
+        report_available=bool(
+            batch.report_pdf_path and Path(batch.report_pdf_path).is_file()
+        ),
+        receipts=results,
+    )
+
+
+@router.post("/batches/{batch_id}", response_model=OcrBatchResult)
+def scan_receipt_batch(
+    batch_id: str,
+    template_id: int | None = Query(default=None, gt=0),
+    language: Literal["eng", "kan", "eng+kan"] = Query(default="eng+kan"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    batch = _owned_batch(batch_id, db, current_user)
+    template = _owned_template(template_id, db, current_user) if template_id else _default_template(db, current_user)
+    receipts = (
+        db.query(Receipt)
+        .filter(Receipt.batch_id == batch.id, Receipt.user_id == current_user.id)
+        .order_by(Receipt.batch_order)
+        .all()
+    )
+    if not receipts:
+        raise HTTPException(status_code=404, detail="Receipt batch is empty")
+
+    batch.processing_status = "processing"
+    batch.report_pdf_path = None
+    batch.report_title = None
+    db.commit()
+
+    results = []
+    for receipt in receipts:
+        try:
+            results.append(_process_receipt(receipt, template, db, current_user, language))
+        except (OCRProcessingError, OSError) as exc:
+            receipt.processing_status = "failed"
+            db.commit()
+            results.append(_result(
+                receipt_id=receipt.id,
+                processing_status="failed",
+                raw_text="",
+                fields=[],
+                items=[],
+                engine=None,
+                warnings=[str(exc)],
+                template_id=template.id,
+                saved=False,
+                message="Extraction failed for this receipt.",
+            ))
+
+    successful_count = sum(result.processing_status == "processed" for result in results)
+    batch.processing_status = (
+        "completed" if successful_count == len(results)
+        else "failed" if successful_count == 0
+        else "partial"
+    )
+    db.commit()
+    return OcrBatchResult(
+        batch_id=batch.id,
+        processing_status=batch.processing_status,
+        results=results,
     )
 
 
@@ -503,6 +626,9 @@ def save_receipt_extraction(
         )
     transaction_synced = _sync_transaction(db, current_user, receipt, field_values)
     receipt.processing_status = "processed"
+    if receipt.batch is not None:
+        receipt.batch.report_pdf_path = None
+        receipt.batch.report_title = None
     db.commit()
     db.refresh(extraction)
     message = "Corrected values saved."
