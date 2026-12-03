@@ -30,12 +30,18 @@ FIELD_ALIASES = {
     "category": r"category|item\s*category",
     "quantity": r"quantity|qty",
     "unit_price": r"unit\s*price|price\s*per\s*unit",
-    "total_amount": r"grand\s*total|total\s*(?:amount|payable|due)|net\s*amount|amount\s*paid|amount|total",
+    "total_amount": (
+        r"grand\s*total|total\s*(?:amount|payable|due)|net\s*amount|amount\s*paid|amount|total|"
+        r"\u0c92\u0c9f\u0ccd(?:\u0c9f|\u0cac)\u0cc1"
+    ),
     "cash_amount": r"cash(?:\s*(?:tendered|received|paid))?",
     "change_amount": r"change(?:\s*(?:due|returned))?",
-    "date": r"transaction\s*date|invoice\s*date|receipt\s*date|date",
+    "date": (
+        r"transaction\s*date|invoice\s*date|receipt\s*date|date|"
+        r"\u0ca6\u0cbf\u0ca8\u0cbe\u0c82\u0c95"
+    ),
     "merchant_name": r"merchant(?:\s*name)?|shop(?:\s*name)?|store(?:\s*name)?|seller|vendor",
-    "tax_gst": r"gst|tax",
+    "tax_gst": r"gst|tax|\u0ca4\u0cc6\u0cb0\u0cbf\u0c97\u0cc6",
     "payment_method": r"payment\s*method|paid\s*via|mode\s*of\s*payment|payment\s*type",
     "transaction_id": r"transaction\s*(?:id|no\.?|number)|txn\s*(?:id|no\.?|number)",
     "reference_number": r"reference\s*(?:no\.?|number|id)?|ref\s*(?:no\.?|number|id)?",
@@ -282,6 +288,11 @@ ITEM_LINE = re.compile(
     r"(?:₹|INR|Rs\.?)?\s*(?P<total>\d[\d,]*(?:\.\d{1,2})?)$",
     re.IGNORECASE,
 )
+QTY_TOTAL_ITEM_LINE = re.compile(
+    r"^(?P<description>.+?)\s+(?P<quantity>\d+(?:\.\d+)?)\s*"
+    r"(?:₹|INR|Rs\.?)?\s*(?P<total>\d[\d,]*\.\d{1,2})$",
+    re.IGNORECASE,
+)
 QTY_FIRST_ITEM_LINE = re.compile(
     r"^(?P<quantity>\d+(?:\.\d+)?)\s+(?P<description>[A-Za-z][A-Za-z0-9 &/.,-]{1,80}?)\s{2,}"
     r"(?:₹|INR|Rs\.?)?\s*(?P<total>\d[\d,]*\.\d{1,2})$",
@@ -299,7 +310,8 @@ def extract_line_items(text: str) -> list[dict[str, Any]]:
     header_roles: list[str] | None = None
     summary_prefix = re.compile(
         r"^\s*(?:sub\s*total|grand\s*total|total|cash|change|tax|gst|cgst|sgst|igst|discount|"
-        r"balance|amount\s*paid|payment|date|invoice|receipt\s*(?:no|number|date)|bank\s*card|approval)\b",
+        r"balance|amount\s*paid|payment|date|invoice|receipt\s*(?:no|number|date)|bank\s*card|approval|"
+        r"\u0ca4\u0cc6\u0cb0\u0cbf\u0c97\u0cc6|\u0c92\u0c9f\u0ccd(?:\u0c9f|\u0cac)\u0cc1)(?=\s|[:=#]|$)",
         re.IGNORECASE,
     )
     for raw_line in text.splitlines():
@@ -338,6 +350,25 @@ def extract_line_items(text: str) -> list[dict[str, Any]]:
                 "confidence": "review",
             })
             continue
+
+        match = QTY_TOTAL_ITEM_LINE.match(candidate)
+        if match:
+            values = match.groupdict()
+            try:
+                quantity = Decimal(values["quantity"])
+                total = Decimal(values["total"].replace(",", ""))
+            except InvalidOperation:
+                continue
+            if quantity > 0 and total >= 0:
+                items.append({
+                    "description": values["description"].strip(),
+                    "category": None,
+                    "quantity": _decimal_text(quantity),
+                    "unit_price": None,
+                    "total": f"{total:.2f}",
+                    "confidence": "review",
+                })
+                continue
 
         qty_match = QTY_FIRST_ITEM_LINE.match(line)
         if qty_match:

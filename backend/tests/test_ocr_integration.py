@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +67,65 @@ def test_custom_fields_ambiguous_values_and_multiple_items():
         ("Tea", "2", "20.00"),
         ("Coffee", "1", "20.00"),
     ]
+
+
+def test_kannada_labels_extract_dates_tax_and_total_without_rewriting_text():
+    total_label = "\u0c92\u0c9f\u0ccd\u0c9f\u0cc1"
+    tax_label = "\u0ca4\u0cc6\u0cb0\u0cbf\u0c97\u0cc6"
+    date_label = "\u0ca6\u0cbf\u0ca8\u0cbe\u0c82\u0c95"
+    text = f"{total_label} Rs 95.00\n{tax_label} 5.00\n{date_label} 15/03/2026"
+    definitions = [
+        {"key": "total_amount", "label": "Total", "data_type": "currency", "enabled": True},
+        {"key": "tax_gst", "label": "Tax / GST", "data_type": "currency", "enabled": True},
+        {"key": "date", "label": "Date", "data_type": "date", "enabled": True},
+    ]
+
+    fields = extract_configured_fields(text, definitions)
+    by_key = {field["key"]: field["value"] for field in fields}
+
+    assert by_key == {
+        "total_amount": "95.00",
+        "tax_gst": "5.00",
+        "date": "2026-03-15",
+    }
+    assert total_label in text and tax_label in text and date_label in text
+
+    recognized_label = "\u0c92\u0c9f\u0ccd\u0cac\u0cc1"
+    recognized_text = f"{recognized_label} Rs 95.00"
+    recognized_total = extract_configured_fields(recognized_text, definitions[:1])
+    assert recognized_total[0]["value"] == "95.00"
+    assert recognized_label in recognized_text
+
+
+def test_item_rows_without_unit_price_preserve_quantity_and_line_total():
+    kannada_item = "\u0c95\u0cbe\u0cab\u0cbf 2 45.00"
+
+    items = extract_line_items(f"Coffee 2 45.00\n{kannada_item}")
+
+    assert items == [
+        {
+            "description": "Coffee",
+            "category": None,
+            "quantity": "2",
+            "unit_price": None,
+            "total": "45.00",
+            "confidence": "review",
+        },
+        {
+            "description": "\u0c95\u0cbe\u0cab\u0cbf",
+            "category": None,
+            "quantity": "2",
+            "unit_price": None,
+            "total": "45.00",
+            "confidence": "review",
+        },
+    ]
+
+    summary_lines = (
+        "\u0ca4\u0cc6\u0cb0\u0cbf\u0c97\u0cc6 5.00\n"
+        "\u0c92\u0c9f\u0ccd\u0cac\u0cc1 Rs 95.00"
+    )
+    assert extract_line_items(summary_lines) == []
 
 
 def test_description_price_table_populates_selected_fields_without_inventing_values():
@@ -189,6 +249,17 @@ def test_gemini_response_maps_selected_custom_fields_and_leaves_missing_values_e
     ]
 
 
+def test_gemini_normalization_preserves_kannada_unicode():
+    kannada_text = "\u0cae\u0cbf\u0cb8\u0cc2\u0cb0\u0cc1 \u0c95\u0cbe\u0cab\u0cbf"
+    response_text = (
+        '{"raw_text":"' + kannada_text + '","fields":[],"items":[]}'
+    )
+
+    normalized = normalize_response(response_text, [])
+
+    assert normalized["raw_text"] == kannada_text
+
+
 def test_gemini_response_preserves_unfamiliar_fields_and_rejects_duplicate_selected_keys():
     definitions = [{"key": "invoice_code", "label": "Invoice code", "enabled": True}]
     extra_field = (
@@ -299,7 +370,7 @@ def test_gemini_disabled_preference_uses_local_even_with_legacy_engine_param(
     monkeypatch.setattr(
         ocr_route,
         "extract_document_text",
-        lambda *_args: OCRTextResult("Grand total: 4.00", "tesseract", [], 1),
+        lambda *_args, **_kwargs: OCRTextResult("Grand total: 4.00", "tesseract", [], 1),
     )
     uploaded = client.post(
         "/api/v1/receipts",
@@ -328,20 +399,20 @@ def test_gemini_api_failure_uses_local_ocr_fallback(client, auth_headers, monkey
     )
     assert preference.status_code == 200
 
+    calls = []
+
     def fail_gemini(*_args):
+        calls.append("gemini")
         raise GeminiProcessingError("rate_limited")
 
+    def local_ocr(_path, engine, _language, **_kwargs):
+        calls.append(engine)
+        if engine == "easyocr":
+            return OCRTextResult("", "easyocr", [], 1)
+        return OCRTextResult("Grand total: 4.00", "tesseract", [], 1)
+
     monkeypatch.setattr(ocr_route, "extract_with_gemini", fail_gemini)
-    monkeypatch.setattr(
-        ocr_route,
-        "extract_document_text",
-        lambda *_args, **_kwargs: OCRTextResult(
-            "Grand total: 4.00",
-            "tesseract",
-            [],
-            1,
-        ),
-    )
+    monkeypatch.setattr(ocr_route, "extract_document_text", local_ocr)
     uploaded = client.post(
         "/api/v1/receipts",
         headers=auth_headers,
@@ -350,7 +421,7 @@ def test_gemini_api_failure_uses_local_ocr_fallback(client, auth_headers, monkey
 
     response = client.post(
         f"/api/v1/ocr/{uploaded.json()['id']}",
-        params={"engine": "gemini", "consent": "true"},
+        params={"engine": "gemini", "consent": "true", "language": "eng"},
         headers=auth_headers,
     )
 
@@ -360,6 +431,7 @@ def test_gemini_api_failure_uses_local_ocr_fallback(client, auth_headers, monkey
     assert result["extracted_text"] == "Grand total: 4.00"
     assert result["amount"]["value"] == "4.00"
     assert any("quota or rate limit" in warning for warning in result["warnings"])
+    assert calls == ["easyocr", "gemini", "tesseract"]
 
 
 def test_empty_gemini_response_is_invalid_and_does_not_count_as_extraction():
@@ -486,6 +558,392 @@ def test_image_ocr_preprocesses_and_returns_text(tmp_path, monkeypatch):
     assert set(np.unique(captured["image"])) <= {0, 255}
 
 
+def test_tesseract_selects_the_highest_confidence_image_variant(monkeypatch):
+    observed_languages = []
+
+    def recognize(image, *, lang, config, output_type):
+        observed_languages.append(lang)
+        assert config == "--psm 6"
+        assert output_type == ocr_service.pytesseract.Output.DICT
+        is_thresholded = len(np.unique(image)) <= 2
+        word = "Processed" if is_thresholded else "Original"
+        confidence = "95" if is_thresholded else "70"
+        return {
+            "text": [word, "9.00"],
+            "conf": [confidence, confidence],
+            "page_num": [1, 1],
+            "block_num": [1, 1],
+            "par_num": [1, 1],
+            "line_num": [1, 1],
+        }
+
+    monkeypatch.setattr(ocr_service, "_configure_tesseract", lambda: None)
+    monkeypatch.setattr(ocr_service.pytesseract, "get_languages", lambda **_kwargs: ["eng", "kan"])
+    monkeypatch.setattr(ocr_service.pytesseract, "image_to_data", recognize)
+
+    image = np.tile(np.arange(32, dtype=np.uint8), (20, 1))
+    text, warnings, confidence = ocr_service._tesseract_text(image, "eng+kan")
+
+    assert text == "Processed 9.00"
+    assert warnings == []
+    assert confidence == 95.0
+    assert observed_languages == ["eng+kan", "eng+kan"]
+
+
+def test_tesseract_kannada_request_uses_both_trained_languages(monkeypatch):
+    observed_languages = []
+
+    def recognize(_image, language):
+        observed_languages.append(language)
+        return "ಕಾಫಿ 45.00", 90.0
+
+    monkeypatch.setattr(ocr_service, "_configure_tesseract", lambda: None)
+    monkeypatch.setattr(
+        ocr_service.pytesseract,
+        "get_languages",
+        lambda **_kwargs: ["eng", "kan"],
+    )
+    monkeypatch.setattr(ocr_service, "_tesseract_candidate", recognize)
+
+    text, warnings, confidence = ocr_service._tesseract_text(
+        np.full((100, 100), 255, dtype=np.uint8),
+        "kan",
+    )
+
+    assert text == "ಕಾಫಿ 45.00"
+    assert warnings == []
+    assert confidence == 90.0
+    assert observed_languages == ["eng+kan", "eng+kan"]
+
+
+def test_easyocr_preprocessing_uses_bounded_language_aware_upscaling():
+    image = np.full((900, 1600, 3), 255, dtype=np.uint8)
+
+    english = ocr_service._prepare_easyocr_image(image, "eng")
+    kannada = ocr_service._prepare_easyocr_image(image, "kan")
+    low_resolution = ocr_service._prepare_easyocr_image(
+        np.full((270, 480, 3), 255, dtype=np.uint8),
+        "eng",
+    )
+    oversized = ocr_service._prepare_easyocr_image(
+        np.full((3000, 4000, 3), 255, dtype=np.uint8),
+        "eng+kan",
+    )
+
+    assert english.shape[:2] == (900, 1600)
+    assert kannada.shape[:2] == (1350, 2400)
+    assert low_resolution.shape[:2] == (405, 720)
+    assert max(oversized.shape[:2]) == ocr_service.MAX_OCR_IMAGE_SIDE
+
+
+def test_easyocr_initializes_once_with_kannada_and_english(monkeypatch):
+    calls = []
+    reader = object()
+
+    def create_reader(languages, **kwargs):
+        calls.append((languages, kwargs))
+        return reader
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "easyocr",
+        SimpleNamespace(Reader=create_reader),
+    )
+    monkeypatch.setattr(ocr_service, "_EASYOCR_READER", None)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        readers = list(executor.map(lambda _index: ocr_service._get_easyocr_reader(), range(16)))
+
+    assert all(loaded_reader is reader for loaded_reader in readers)
+    assert calls == [(["kn", "en"], {"gpu": False, "verbose": False})]
+
+
+def test_easyocr_preserves_kannada_and_english_receipt_text(monkeypatch):
+    class Reader:
+        def readtext(self, _image, **kwargs):
+            assert kwargs == {"detail": 1, "paragraph": False}
+            return [
+                ([[0, 0], [100, 0], [100, 20], [0, 20]], "ಕಾಫಿ ₹120.00", 0.95),
+                ([[0, 25], [100, 25], [100, 45], [0, 45]], "Cafe receipt", 0.92),
+            ]
+
+    monkeypatch.setattr(ocr_service, "_get_easyocr_reader", lambda: Reader())
+
+    text, warnings, confidence = ocr_service._easyocr_text(
+        np.full((80, 200, 3), 255, dtype=np.uint8),
+        "eng+kan",
+    )
+
+    assert "ಕಾಫಿ ₹120.00" in text
+    assert "Cafe receipt" in text
+    assert warnings == []
+    assert confidence == pytest.approx(0.935)
+    assert ocr_service.is_usable_ocr_text("ಕಾಫಿ ₹120.00")
+    assert not ocr_service.is_usable_ocr_text("₹₨€")
+
+
+def test_ocr_rejects_extreme_image_dimensions_before_decode(tmp_path, monkeypatch):
+    class ImageHeader:
+        width = ocr_service.MAX_OCR_IMAGE_PIXELS
+        height = 2
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    image_path = tmp_path / "oversized.png"
+    image_path.write_bytes(b"not decoded")
+    monkeypatch.setattr(ocr_service.Image, "open", lambda _path: ImageHeader())
+
+    with pytest.raises(ocr_service.OCRProcessingError, match="maximum OCR size"):
+        ocr_service._read_image(image_path)
+
+
+def test_paddle_fallback_selects_kannada_model_for_bilingual_receipts(monkeypatch):
+    calls = []
+
+    class Engine:
+        def predict(self, _image):
+            return []
+
+    monkeypatch.setattr(
+        ocr_service,
+        "_get_paddle_engine",
+        lambda language: calls.append(language) or Engine(),
+    )
+
+    text, polygons = ocr_service._paddle_text(
+        np.full((80, 200, 3), 255, dtype=np.uint8),
+        "eng+kan",
+    )
+
+    assert calls == ["kan"]
+    assert text == ""
+    assert polygons == []
+
+
+def test_tesseract_falls_back_to_paddle_only_after_no_readable_text(monkeypatch):
+    calls = []
+
+    def tesseract(_image, _language):
+        calls.append("tesseract")
+        return "₹₨", []
+
+    def paddle(_image, language):
+        calls.append(("paddle", language))
+        return "ಕಾಫಿ 120.00", []
+
+    monkeypatch.setattr(ocr_service, "_tesseract_text", tesseract)
+    monkeypatch.setattr(ocr_service, "_paddle_text", paddle)
+
+    text, engine, warnings, _confidence = ocr_service._run_page(
+        np.full((80, 200, 3), 255, dtype=np.uint8),
+        "tesseract",
+        "eng+kan",
+    )
+
+    assert calls == ["tesseract", ("paddle", "eng+kan")]
+    assert text == "ಕಾಫಿ 120.00"
+    assert engine == "paddle"
+    assert any("Kannada model" in warning for warning in warnings)
+
+
+def test_tesseract_primary_can_defer_paddle_until_later_fallback(monkeypatch):
+    calls = []
+
+    def tesseract(_image, _language):
+        calls.append("tesseract")
+        return "", []
+
+    def paddle(_image, _language):
+        calls.append("paddle")
+        return "ಕಾಫಿ 120.00", []
+
+    monkeypatch.setattr(ocr_service, "_tesseract_text", tesseract)
+    monkeypatch.setattr(ocr_service, "_paddle_text", paddle)
+
+    text, engine, _warnings, _confidence = ocr_service._run_page(
+        np.full((80, 200, 3), 255, dtype=np.uint8),
+        "tesseract",
+        "kan",
+        allow_fallback=False,
+    )
+
+    assert calls == ["tesseract"]
+    assert text == ""
+    assert engine == "tesseract"
+
+
+def test_easyocr_upload_api_uses_primary_reader(client, auth_headers, monkeypatch):
+    class Reader:
+        def readtext(self, _image, **_kwargs):
+            return [
+                ([[0, 0], [120, 0], [120, 20], [0, 20]], "ಕಾಫಿ ₹120.00", 0.96),
+            ]
+
+    monkeypatch.setattr(ocr_service, "_get_easyocr_reader", lambda: Reader())
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("kannada-receipt.png", _png_bytes(), "image/png")},
+    )
+    assert uploaded.status_code == 201
+
+    scanned = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"language": "eng"},
+        headers=auth_headers,
+    )
+
+    assert scanned.status_code == 200
+    assert scanned.json()["engine"] == "easyocr"
+    assert "ಕಾಫಿ ₹120.00" in scanned.json()["extracted_text"]
+
+
+def test_easyocr_gemini_and_local_fallback_order(client, auth_headers, monkeypatch):
+    from app.routes import ocr as ocr_route
+
+    preference = client.patch(
+        "/api/v1/users/me",
+        headers=auth_headers,
+        json={"gemini_ocr_enabled": True},
+    )
+    assert preference.status_code == 200
+    calls = []
+
+    def extract(_path, engine, _language, **_kwargs):
+        calls.append(engine)
+        if engine == "easyocr":
+            return OCRTextResult("", "easyocr", [], 1)
+        return OCRTextResult("Grand total: 4.00", "tesseract", [], 1)
+
+    def fail_gemini(*_args):
+        calls.append("gemini")
+        raise GeminiProcessingError("not_configured")
+
+    monkeypatch.setattr(ocr_route, "extract_document_text", extract)
+    monkeypatch.setattr(ocr_route, "extract_with_gemini", fail_gemini)
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("fallback-order.png", b"receipt", "image/png")},
+    )
+
+    scanned = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"language": "eng"},
+        headers=auth_headers,
+    )
+
+    assert scanned.status_code == 200
+    assert calls == ["easyocr", "gemini", "tesseract"]
+    assert scanned.json()["engine"] == "tesseract"
+    assert scanned.json()["extracted_text"] == "Grand total: 4.00"
+
+
+def test_easyocr_success_skips_gemini_and_local_fallback(client, auth_headers, monkeypatch):
+    from app.routes import ocr as ocr_route
+
+    preference = client.patch(
+        "/api/v1/users/me",
+        headers=auth_headers,
+        json={"gemini_ocr_enabled": True},
+    )
+    assert preference.status_code == 200
+    calls = []
+
+    def easyocr_result(_path, engine, _language, **_kwargs):
+        calls.append(engine)
+        return OCRTextResult("ಕಾಫಿ ₹120.00", "easyocr", [], 1)
+
+    def should_not_call(*_args):
+        raise AssertionError("Gemini must not run when EasyOCR succeeds")
+
+    monkeypatch.setattr(ocr_route, "extract_document_text", easyocr_result)
+    monkeypatch.setattr(ocr_route, "extract_with_gemini", should_not_call)
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("easyocr-primary.png", b"receipt", "image/png")},
+    )
+
+    scanned = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"language": "eng"},
+        headers=auth_headers,
+    )
+
+    assert scanned.status_code == 200
+    assert scanned.json()["engine"] == "easyocr"
+    assert calls == ["easyocr"]
+
+
+def test_low_confidence_tesseract_uses_easyocr_fallback(client, auth_headers, monkeypatch):
+    from app.routes import ocr as ocr_route
+
+    calls = []
+
+    def recognize(_path, engine, _language, **_kwargs):
+        calls.append(engine)
+        if engine == "tesseract":
+            return OCRTextResult("Grand total: 4.00", "tesseract", [], 1, confidence=50.0)
+        return OCRTextResult("Grand total: 4.00", "easyocr", [], 1, confidence=0.82)
+
+    monkeypatch.setattr(ocr_route, "extract_document_text", recognize)
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("low-confidence.png", b"receipt", "image/png")},
+    )
+
+    scanned = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"language": "eng+kan"},
+        headers=auth_headers,
+    )
+
+    assert scanned.status_code == 200
+    assert scanned.json()["engine"] == "easyocr"
+    assert calls == ["tesseract", "easyocr"]
+
+
+def test_paddle_is_last_resort_when_local_results_are_low_confidence(
+    client,
+    auth_headers,
+    monkeypatch,
+):
+    from app.routes import ocr as ocr_route
+
+    calls = []
+
+    def recognize(_path, engine, _language, **_kwargs):
+        calls.append(engine)
+        if engine == "tesseract":
+            return OCRTextResult("Primary receipt 4.00", "tesseract", [], 1, confidence=50.0)
+        if engine == "easyocr":
+            return OCRTextResult("Alternate receipt 4.00", "easyocr", [], 1, confidence=0.2)
+        return OCRTextResult("Paddle receipt 4.00", "paddle", [], 1)
+
+    monkeypatch.setattr(ocr_route, "extract_document_text", recognize)
+    uploaded = client.post(
+        "/api/v1/receipts",
+        headers=auth_headers,
+        files={"file": ("low-confidence-all.png", b"receipt", "image/png")},
+    )
+
+    scanned = client.post(
+        f"/api/v1/ocr/{uploaded.json()['id']}",
+        params={"language": "eng+kan"},
+        headers=auth_headers,
+    )
+
+    assert scanned.status_code == 200
+    assert calls == ["tesseract", "easyocr", "paddle"]
+    assert scanned.json()["engine"] == "tesseract"
+    assert any("without comparable confidence" in warning for warning in scanned.json()["warnings"])
+
+
 def test_pdf_ocr_processes_every_page(tmp_path, monkeypatch):
     pdf_path = tmp_path / "multipage.pdf"
     pdf_path.write_bytes(b"mock-pdf")
@@ -515,7 +973,7 @@ def test_handwritten_english_gemini_fallback_uses_trocr_after_printed_engines(tm
 
     def recognize(_path, engine, language):
         calls.append((engine, language))
-        if engine == "paddle":
+        if engine == "tesseract":
             return OCRTextResult("Printed-engine result", "tesseract", [], 1)
         return OCRTextResult("Handwritten result", "trocr", [], 1)
 
@@ -527,7 +985,7 @@ def test_handwritten_english_gemini_fallback_uses_trocr_after_printed_engines(tm
         handwritten=True,
     )
 
-    assert calls == [("paddle", "eng"), ("trocr", "eng")]
+    assert calls == [("tesseract", "eng"), ("trocr", "eng")]
     assert result.raw_text == "Handwritten result"
     assert result.engine == "trocr"
     assert any("TrOCR" in warning for warning in result.warnings)
@@ -585,7 +1043,7 @@ def test_template_review_corrections_pdf_and_user_isolation(client, auth_headers
     monkeypatch.setattr(
         ocr_route,
         "extract_document_text",
-        lambda *_args: OCRTextResult(text, "tesseract", [], 1),
+        lambda *_args, **_kwargs: OCRTextResult(text, "tesseract", [], 1),
     )
 
     receipt_ids = []
@@ -708,7 +1166,7 @@ def test_ocr_api_returns_itemized_rows_and_raw_text_for_selected_fields(
     monkeypatch.setattr(
         ocr_route,
         "extract_document_text",
-        lambda *_args: OCRTextResult(raw_text, "tesseract", [], 1),
+        lambda *_args, **_kwargs: OCRTextResult(raw_text, "tesseract", [], 1),
     )
     uploaded = client.post(
         "/api/v1/receipts",
@@ -787,7 +1245,7 @@ def test_bulk_upload_consolidated_pdf_with_batches_and_partial_failures(
     monkeypatch.setattr(
         ocr_route,
         "extract_document_text",
-        lambda *_args: OCRTextResult(
+        lambda *_args, **_kwargs: OCRTextResult(
             "Merchant: Fresh Mart\nDate: 2026-11-20\nMilk 2 30.00 60.00\nTotal: 60.00",
             "tesseract",
             [],
@@ -975,10 +1433,10 @@ def test_batch_ocr_keeps_partial_results_and_persists_consolidated_pdf(
     batch_id = receipts[0]["batch_id"]
     calls = 0
 
-    def fake_local_ocr(*_args):
+    def fake_local_ocr(*_args, **_kwargs):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls >= 2:
             raise OCRProcessingError("Simulated page extraction failure")
         return OCRTextResult("Merchant: Corner Shop\nGrand total: 4.00", "tesseract", [], 1)
 

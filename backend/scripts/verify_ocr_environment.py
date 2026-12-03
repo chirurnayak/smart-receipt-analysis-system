@@ -19,6 +19,7 @@ PACKAGES = (
     ("opencv-contrib-python", "cv2"),
     ("pytesseract", "pytesseract"),
     ("pdf2image", "pdf2image"),
+    ("easyocr", "easyocr"),
     ("paddlepaddle", "paddle"),
     ("paddleocr", "paddleocr"),
     ("torch", "torch"),
@@ -169,14 +170,22 @@ def report_torch_runtime() -> bool:
 
 def report_ocr_imports() -> bool:
     try:
+        import easyocr
         import torch
         from paddleocr import PaddleOCR
         from transformers import TrOCRProcessor, VisionEncoderDecoderModel
 
+        supported_languages = set(easyocr.config.all_lang_list)
+        easyocr_languages = {"kn", "en"}
         print(f"OCR framework import order: PyTorch {torch.__version__} before PaddleOCR")
+        print(f"EasyOCR API: {easyocr.__version__}")
+        print(
+            "EasyOCR Kannada/English language codes: "
+            + (", ".join(sorted(easyocr_languages & supported_languages)) or "none")
+        )
         print(f"PaddleOCR API: {PaddleOCR.__name__}")
         print(f"TrOCR API: {TrOCRProcessor.__name__}, {VisionEncoderDecoderModel.__name__}")
-        return True
+        return easyocr_languages.issubset(supported_languages)
     except Exception as exc:
         print(f"OCR API import check: FAILED ({exc})")
         return False
@@ -184,6 +193,13 @@ def report_ocr_imports() -> bool:
 
 def report_model_caches() -> None:
     home = Path.home()
+    easyocr_root = Path(os.environ.get("EASYOCR_MODULE_PATH", home / ".EasyOCR")) / "model"
+    easyocr_models = sorted(entry.name for entry in easyocr_root.glob("*.pth"))
+    print(
+        "EasyOCR cached model files: "
+        + (", ".join(easyocr_models) if easyocr_models else f"none found in {easyocr_root}")
+    )
+
     paddle_roots = {
         Path(os.environ["PADDLE_PDX_CACHE_HOME"])
         if os.environ.get("PADDLE_PDX_CACHE_HOME")

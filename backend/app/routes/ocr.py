@@ -43,8 +43,9 @@ from ..services.extraction_service import (
 from ..services.gemini_service import GeminiProcessingError, extract_with_gemini, infer_section
 from ..services.ocr_service import (
     OCRProcessingError,
+    OCRTextResult,
     extract_document_text,
-    extract_local_fallback,
+    is_usable_ocr_text,
 )
 from ..services.transaction_service import update_duplicate_status
 from .receipts import resolve_receipt_path
@@ -110,10 +111,55 @@ def _owned_batch(batch_id: str, db: Session, user: User) -> ReceiptBatch:
     return batch
 
 
-def _local_extraction(path: Path, language: str, handwritten: bool):
-    if handwritten:
-        return extract_local_fallback(path, language, handwritten=True)
-    return extract_document_text(path, "paddle", language)
+def _is_handwritten_document(document_type: str) -> bool:
+    return any(
+        term in document_type.casefold()
+        for term in ("handwriting", "handwritten", "hand-written", "notes")
+    )
+
+
+def _primary_ocr_engine(language: str, handwritten: bool) -> str:
+    if handwritten and language == "eng":
+        return "trocr"
+    return "easyocr" if language == "eng" else "tesseract"
+
+
+def _ocr_confidence_threshold(engine: str) -> float:
+    return 0.45 if engine == "easyocr" else 70.0
+
+
+def _ocr_result_is_confident(result: OCRTextResult) -> bool:
+    if not is_usable_ocr_text(result.raw_text):
+        return False
+    if result.confidence is None:
+        return True
+    return result.confidence >= _ocr_confidence_threshold(result.engine)
+
+
+def _ocr_quality_score(result: OCRTextResult) -> float:
+    if not is_usable_ocr_text(result.raw_text):
+        return -1.0
+    if result.confidence is None:
+        return 0.0
+    return (
+        result.confidence
+        if result.engine == "easyocr"
+        else result.confidence / 100.0
+    )
+
+
+def _recognize_with_engine(
+    path: Path,
+    engine: str,
+    language: str,
+) -> tuple[OCRTextResult | None, str | None]:
+    try:
+        result = extract_document_text(
+            path, engine, language, allow_fallback=False
+        )
+        return result, None
+    except (OCRProcessingError, OSError) as exc:
+        return None, f"{engine} OCR failed: {exc}"
 
 
 def _line_item_data(item: ReceiptLineItem) -> ReceiptLineItemData:
@@ -289,13 +335,33 @@ def _process_receipt(
 
     definitions = _template_fields(template)
     warnings = []
-    if current_user.gemini_ocr_enabled:
+    handwritten = _is_handwritten_document(template.document_type)
+    primary_engine = _primary_ocr_engine(language, handwritten)
+    primary_result, primary_error = _recognize_with_engine(path, primary_engine, language)
+    if primary_result is not None:
+        warnings.extend(primary_result.warnings)
+    else:
+        if primary_error:
+            warnings.append(primary_error)
+        primary_result = None
+
+    raw_text = primary_result.raw_text if primary_result else ""
+    result_engine = primary_result.engine if primary_result else primary_engine
+    fields = []
+    items = []
+    gemini_used = False
+    primary_is_confident = bool(
+        primary_result and _ocr_result_is_confident(primary_result)
+    )
+
+    if not primary_is_confident and current_user.gemini_ocr_enabled:
         try:
             gemini_result = extract_with_gemini(path, definitions, template.document_type)
             raw_text = gemini_result["raw_text"]
             result_engine = "gemini"
             fields = gemini_result["fields"]
             items = gemini_result["items"]
+            gemini_used = True
         except GeminiProcessingError as exc:
             fallback_messages = {
                 "not_configured": "Gemini is not configured; local OCR was used.",
@@ -310,29 +376,71 @@ def _process_receipt(
             base_msg = fallback_messages.get(exc.category, "Gemini processing failed; local OCR was used.")
             detail = getattr(exc, "detail", None)
             warnings.append(f"{base_msg} ({detail})" if detail else base_msg)
-            handwritten = any(
-                term in template.document_type.casefold()
-                for term in ("handwriting", "handwritten", "hand-written", "notes")
-            )
-            text_result = _local_extraction(path, language, handwritten)
-            raw_text = text_result.raw_text
-            result_engine = text_result.engine
-            warnings.extend(text_result.warnings)
-            items = extract_line_items(raw_text)
-            fields = organize_extraction_sections(
-                raw_text,
-                extract_configured_fields(raw_text, definitions, line_items=items),
-                items,
-            )
-    else:
-        handwritten = any(
-            term in template.document_type.casefold()
-            for term in ("handwriting", "handwritten", "hand-written", "notes")
+
+    if not gemini_used and not primary_is_confident:
+        fallback_engines = (
+            ["easyocr", "tesseract"]
+            if primary_engine == "trocr"
+            else ["tesseract" if primary_engine == "easyocr" else "easyocr"]
         )
-        text_result = _local_extraction(path, language, handwritten)
-        raw_text = text_result.raw_text
-        result_engine = text_result.engine
-        warnings.extend(text_result.warnings)
+        selected_result = primary_result
+        for fallback_engine in fallback_engines:
+            fallback_result, fallback_error = _recognize_with_engine(
+                path,
+                fallback_engine,
+                language,
+            )
+            if fallback_result is None:
+                if fallback_error:
+                    warnings.append(fallback_error)
+                continue
+            warnings.extend(fallback_result.warnings)
+            if not is_usable_ocr_text(fallback_result.raw_text):
+                continue
+            if (
+                selected_result is None
+                or not is_usable_ocr_text(selected_result.raw_text)
+                or _ocr_quality_score(fallback_result)
+                > 1.5 * _ocr_quality_score(selected_result)
+            ):
+                selected_result = fallback_result
+            if _ocr_result_is_confident(fallback_result):
+                break
+
+        if (
+            not selected_result
+            or not _ocr_result_is_confident(selected_result)
+        ):
+            paddle_result, paddle_error = _recognize_with_engine(path, "paddle", language)
+            if paddle_result is None:
+                if paddle_error:
+                    warnings.append(paddle_error)
+            else:
+                warnings.extend(paddle_result.warnings)
+                if is_usable_ocr_text(paddle_result.raw_text):
+                    if (
+                        not selected_result
+                        or not is_usable_ocr_text(selected_result.raw_text)
+                        or _ocr_quality_score(paddle_result)
+                        > 1.5 * _ocr_quality_score(selected_result)
+                    ):
+                        selected_result = paddle_result
+                    else:
+                        warnings.append(
+                            "PaddleOCR returned text without comparable confidence; "
+                            "the stronger measured local result was retained."
+                        )
+
+        if selected_result:
+            raw_text = selected_result.raw_text
+            result_engine = selected_result.engine
+            if result_engine != primary_engine:
+                warnings.append(
+                    f"{primary_engine} returned low-confidence or unusable text; "
+                    f"{result_engine} was selected."
+                )
+
+    if not gemini_used:
         items = extract_line_items(raw_text)
         fields = organize_extraction_sections(
             raw_text,

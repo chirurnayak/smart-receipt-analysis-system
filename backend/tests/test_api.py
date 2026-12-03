@@ -253,7 +253,7 @@ def test_ocr_missing_tesseract_returns_actionable_error(client, auth_headers, mo
 
     from app.routes import ocr as ocr_route
 
-    def missing_tesseract(_path, _engine, _language):
+    def missing_tesseract(_path, _engine, _language, **_kwargs):
         raise OCRProcessingError("Tesseract is not installed or it's not in your PATH.")
 
     monkeypatch.setattr(ocr_route, "extract_document_text", missing_tesseract)

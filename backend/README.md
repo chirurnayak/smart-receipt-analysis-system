@@ -41,14 +41,26 @@ On startup, the backend creates missing tables and applies additive SQLite schem
 upgrades for receipt categories, batches, and the per-user Gemini OCR preference.
 Existing receipt and user data is preserved.
 
-Install Tesseract OCR from https://github.com/tesseract-ocr/tesseract and ensure
-`tesseract.exe` is on `PATH`. English and Kannada Tesseract language data are required
-for printed text recognition. PDF OCR also requires Poppler. `POPPLER_PATH` is read by
+EasyOCR is configured for Kannada (`kn`) and English (`en`). Its reader is initialized
+once per backend process and reused. It is the primary printed-text engine for English
+receipts; Kannada and mixed-language receipts use Tesseract's verified `eng+kan`
+language combination first. EasyOCR downloads its detector/recognizer weights on first
+use and caches them under `~/.EasyOCR/model` (or `EASYOCR_MODULE_PATH`). PDF OCR also requires Poppler.
+`POPPLER_PATH` is read by
 the backend and passed to `pdf2image` for both PDF page inspection and rendering. The
 Set `POPPLER_PATH` in `.env` if Poppler is not on `PATH`. The directory must contain
 `pdftoppm.exe` and `pdfinfo.exe`; leaving the setting empty uses the executables on
 `PATH`.
 
+Install Tesseract from
+https://github.com/tesseract-ocr/tesseract and ensure `tesseract.exe` is on `PATH`.
+English (`eng`) and Kannada (`kan`) trained data are required for Kannada and mixed
+receipts; the Kannada route requests both language models so English labels and values
+remain recognizable. Tesseract compares original grayscale and Otsu-thresholded images
+using word confidence, retaining the stronger result. EasyOCR uses bounded upscaling for
+small images and Kannada/mixed-language input, with contrast enhancement only for
+low-contrast images.
+PaddleOCR remains a later local fallback and uses its Kannada model when available.
 PaddleOCR and TrOCR download their pretrained models on first use. The default
 PaddleOCR PP-OCRv6 models do not provide Kannada recognition. Its `lang="ka"` mapping
 selects the legacy `PP-OCRv3_mobile_det` / `ka_PP-OCRv3_mobile_rec` models for printed
@@ -79,10 +91,16 @@ sent to Google's Gemini API automatically for processing. The preference is stor
 on the user's account. When disabled, processing uses the local OCR engines only.
 Google API quotas and applicable pricing/data policies may apply.
 
-When Gemini is enabled but unavailable, rate-limited, times out, or returns invalid
-data, the backend falls back to local OCR. PaddleOCR and Tesseract handle printed
-text, and TrOCR is available for appropriate handwriting cases. Gemini credentials
-remain in `backend/.env`; they are not sent to the frontend.
+For printed English receipts, EasyOCR runs first; for Kannada and mixed receipts,
+Tesseract (`eng+kan`) runs first. An empty or low-confidence result triggers Gemini
+first when the user's preference is enabled. If Gemini is disabled or fails, the other
+supported local engine is tried, followed by PaddleOCR when neither provides confident
+usable text. Paddle output without a comparable confidence score does not replace a
+measured stronger result. English handwriting templates use TrOCR first; TrOCR does not
+support Kannada handwriting. Local OCR remains available when Gemini is unconfigured
+or unavailable. Raw OCR text is retained as recognized and is not translated or
+transliterated. Gemini credentials remain in `backend/.env`; they are not sent to the
+frontend.
 
 Verify the OCR dependencies and local model caches from this directory:
 
@@ -165,8 +183,10 @@ limitation rather than estimating revenue or payment statuses.
 All protected routes require `Authorization: Bearer <access_token>`.
 OCR templates, uploaded receipts, reviewed extractions, batch results, and receipt
 PDF exports are scoped to the authenticated account. Bulk upload creates one ordered
-batch with a combined source PDF. The backend chooses Gemini or local OCR from the
-authenticated user's preference; normal users do not choose an engine per upload.
+batch with a combined source PDF. The OCR engine is selected by requested language and
+document type. The authenticated user's preference controls whether Gemini is tried
+after an empty or low-confidence primary result; normal users do not choose an engine
+per upload.
 Batch processing keeps each receipt separate. The consolidated PDF includes receipt
 details and source pages, without calculating a batch-wide transaction total. Excel
 export remains available for structured receipt data.
