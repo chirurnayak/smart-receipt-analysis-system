@@ -1550,8 +1550,6 @@ td select {
     grid-template-columns: 1fr;
   }
 }
-<<<<<<< HEAD
-=======
 
 @media (max-width: 700px) {
   .receipt-workspace-toolbar,
@@ -2023,4 +2021,3 @@ td select {
     min-height: 170px;
   }
 }
->>>>>>> 9178d6f (Removed Analytics)

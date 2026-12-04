@@ -5,6 +5,7 @@ export interface User {
   id: number
   name: string
   email: string
+  gemini_ocr_enabled: boolean
   created_at: string
 }
 
@@ -13,8 +14,31 @@ export interface Receipt {
   original_filename: string
   upload_date: string
   processing_status: string
+  batch_id: string | null
+  batch_order: number | null
   category_id: number | null
   category_name: string | null
+}
+
+export interface ReceiptBatchItem {
+  receipt: Receipt
+  extraction: OcrResult | null
+}
+
+export interface ReceiptBatch {
+  batch_id: string
+  processing_status: string
+  created_at: string
+  report_available: boolean
+  receipts: ReceiptBatchItem[]
+}
+
+export interface ReceiptBatchSummary {
+  batch_id: string
+  processing_status: string
+  created_at: string
+  receipt_count: number
+  report_available: boolean
 }
 
 export interface ReceiptCategory {
@@ -122,6 +146,12 @@ export interface OcrResult {
   template_id: number | null
   saved: boolean
   message: string | null
+}
+
+export interface OcrBatchResult {
+  batch_id: string
+  processing_status: string
+  results: OcrResult[]
 }
 
 export interface AnalyticsSummary {
@@ -241,6 +271,11 @@ export async function getCurrentUser(): Promise<User> {
   return data
 }
 
+export async function updateGeminiOcrPreference(enabled: boolean): Promise<User> {
+  const { data } = await api.patch<User>('/users/me', { gemini_ocr_enabled: enabled })
+  return data
+}
+
 export async function listReceipts(filters: ReceiptFilters = {}): Promise<Receipt[]> {
   const { data } = await api.get<Receipt[]>('/receipts', { params: filters })
   return data
@@ -292,6 +327,7 @@ export async function uploadReceipt(
 
 export async function uploadReceiptsBulk(
   files: File[],
+  batchId?: string | null,
   onProgress?: (percentage: number) => void,
 ): Promise<Receipt[]> {
   const formData = new FormData()
@@ -299,6 +335,7 @@ export async function uploadReceiptsBulk(
     formData.append('files', file)
   }
   const { data } = await api.post<Receipt[]>('/receipts/bulk', formData, {
+    params: batchId ? { batch_id: batchId } : undefined,
     headers: { 'Content-Type': 'multipart/form-data' },
     onUploadProgress: event => {
       if (event.total) onProgress?.(Math.round((event.loaded / event.total) * 30))
@@ -318,14 +355,32 @@ export async function downloadReceipt(receipt: Receipt): Promise<void> {
 
 export async function scanReceipt(
   receiptId: number,
-  engine: OcrEngine = 'tesseract',
   language: OcrLanguage = 'eng+kan',
   templateId?: number,
-  consent = false,
 ): Promise<OcrResult> {
   const { data } = await api.post<OcrResult>(`/ocr/${receiptId}`, null, {
-    params: { engine, language, template_id: templateId, consent },
+    params: { language, template_id: templateId },
   })
+  return data
+}
+
+export async function scanReceiptBatch(
+  batchId: string,
+  templateId?: number,
+): Promise<OcrBatchResult> {
+  const { data } = await api.post<OcrBatchResult>(`/ocr/batches/${batchId}`, null, {
+    params: { template_id: templateId },
+  })
+  return data
+}
+
+export async function getReceiptBatch(batchId: string): Promise<ReceiptBatch> {
+  const { data } = await api.get<ReceiptBatch>(`/ocr/batches/${batchId}`)
+  return data
+}
+
+export async function listReceiptBatches(): Promise<ReceiptBatchSummary[]> {
+  const { data } = await api.get<ReceiptBatchSummary[]>('/receipts/batches')
   return data
 }
 
@@ -420,6 +475,29 @@ export async function downloadConsolidatedPdf(
   const disposition = headers['content-disposition'] as string | undefined
   const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'batch-receipt-report.pdf'
   saveBlob(data, filename)
+}
+
+export async function generateBatchPdf(
+  batchId: string,
+  batchTitle: string | null,
+  includeRawText: boolean,
+): Promise<{ blob: Blob; filename: string }> {
+  const { data, headers } = await api.post<Blob>(
+    '/exports/receipts/consolidated-pdf',
+    {
+      batch_id: batchId,
+      batch_title: batchTitle || null,
+      include_raw_text: includeRawText,
+    },
+    { responseType: 'blob' },
+  )
+  const disposition = headers['content-disposition'] as string | undefined
+  const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || `receipt-batch-${batchId}.pdf`
+  return { blob: data, filename }
+}
+
+export function saveConsolidatedPdf(blob: Blob, filename: string): void {
+  saveBlob(blob, filename)
 }
 
 export async function listTransactions(filters: TransactionFilters): Promise<Transaction[]> {
