@@ -50,7 +50,37 @@ def upgrade_schema(target_engine: Engine = engine) -> None:
     inspector = inspect(target_engine)
     receipt_columns = {column["name"] for column in inspector.get_columns("receipts")}
     user_columns = {column["name"] for column in inspector.get_columns("users")}
+    category_columns = {column["name"] for column in inspector.get_columns("categories")}
+    extraction_columns = {column["name"] for column in inspector.get_columns("receipt_extractions")}
     with target_engine.begin() as connection:
+        if "fields_json" not in category_columns:
+            connection.execute(
+                text("ALTER TABLE categories ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'")
+            )
+        if "extracted_amount" not in extraction_columns:
+            connection.execute(
+                text("ALTER TABLE receipt_extractions ADD COLUMN extracted_amount NUMERIC(14, 2)")
+            )
+        if "extracted_date" not in extraction_columns:
+            connection.execute(
+                text("ALTER TABLE receipt_extractions ADD COLUMN extracted_date DATETIME")
+            )
+        if "extracted_merchant" not in extraction_columns:
+            connection.execute(
+                text("ALTER TABLE receipt_extractions ADD COLUMN extracted_merchant VARCHAR(255)")
+            )
+        if "extracted_donor" not in extraction_columns:
+            connection.execute(
+                text("ALTER TABLE receipt_extractions ADD COLUMN extracted_donor VARCHAR(255)")
+            )
+        if "extracted_receipt_number" not in extraction_columns:
+            connection.execute(
+                text("ALTER TABLE receipt_extractions ADD COLUMN extracted_receipt_number VARCHAR(120)")
+            )
+        if "extracted_payment_method" not in extraction_columns:
+            connection.execute(
+                text("ALTER TABLE receipt_extractions ADD COLUMN extracted_payment_method VARCHAR(100)")
+            )
         if "category_id" not in receipt_columns:
             connection.execute(
                 text(
@@ -79,4 +109,13 @@ def upgrade_schema(target_engine: Engine = engine) -> None:
         )
         connection.execute(
             text("CREATE INDEX IF NOT EXISTS ix_receipt_batches_user_id ON receipt_batches(user_id)")
+        )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_receipt_extractions_extracted_amount ON receipt_extractions(extracted_amount)")
+        )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_receipt_extractions_extracted_date ON receipt_extractions(extracted_date)")
+        )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_receipt_extractions_extracted_donor ON receipt_extractions(extracted_donor)")
         )

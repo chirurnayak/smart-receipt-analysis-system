@@ -41,11 +41,24 @@ export interface ReceiptBatchSummary {
   report_available: boolean
 }
 
+export interface CategoryFieldDefinition {
+  key: string
+  label: string
+  data_type: 'text' | 'number' | 'currency' | 'date'
+  required: boolean
+  display_order: number
+  extract_by_ocr: boolean
+  editable: boolean
+  description: string
+  synonyms: string[]
+}
+
 export interface ReceiptCategory {
   id: number
   name: string
   description: string
   color: string
+  fields: CategoryFieldDefinition[]
   created_at: string
 }
 
@@ -56,11 +69,23 @@ export interface ReceiptFilters {
   date_to?: string
   month?: number
   year?: number
+  amount?: string
   amount_min?: string
   amount_max?: string
   merchant?: string
+  donor?: string
+  receipt_number?: string
+  payment_method?: string
   product?: string
   status_filter?: string
+}
+
+export interface ReceiptFilterSummary {
+  matching_receipts: number
+  total_amount: string | number
+  highest_amount: string | number | null
+  lowest_amount: string | number | null
+  unique_donors: number
 }
 
 export interface Transaction {
@@ -154,95 +179,6 @@ export interface OcrBatchResult {
   results: OcrResult[]
 }
 
-export interface AnalyticsSummary {
-  total_amount: string
-  transaction_count: number
-  unique_payers: number
-  payers_above_threshold: number
-  average_amount: string
-  highest_payment: string
-  lowest_payment: string
-}
-
-export interface SmartAnalyticsReceipt {
-  receipt_id: number
-  receipt_title: string
-  category_id: number | null
-  category_name: string | null
-  recorded_amount: string | number
-  transaction_count: number
-}
-
-export interface SmartAnalyticsPayment {
-  id: number
-  receipt_id: number | null
-  receipt_title: string | null
-  payer_name: string | null
-  transaction_id: string | null
-  amount: string | number
-  transaction_date: string
-  payment_method: string | null
-  reference_number: string | null
-  duplicate_status: boolean
-  created_at: string
-}
-
-export interface SmartAnalytics {
-  summary: {
-    recorded_amount: string | number
-    transaction_count: number
-    average_transaction_value: string | number | null
-    possible_duplicates_excluded: number
-    comparison_period_amount: string | number | null
-  }
-  payment_outcomes_tracked: boolean
-  refunds_tracked: boolean
-  payment_count: number
-  payment_page: number
-  payment_page_size: number
-  receipts: SmartAnalyticsReceipt[]
-  daily_trend: Array<{
-    date: string
-    recorded_amount: string | number
-    transaction_count: number
-  }>
-  payments: SmartAnalyticsPayment[]
-}
-
-export interface PaymentMethodSummary {
-  payment_method: string
-  total_amount: string
-  transaction_count: number
-}
-
-export interface CollectionSummary {
-  date?: string
-  month?: string
-  total_amount: string
-  transaction_count: number
-}
-
-export interface CategoryAnalytics {
-  category_id: number | null
-  category_name: string
-  color: string
-  receipt_count: number
-  confirmed_receipt_count: number
-  incomplete_receipt_count: number
-  total_amount: string | number
-  average_amount: string | number
-  highest_amount: string | number
-  lowest_amount: string | number
-  spending_over_time: Array<{
-    date: string
-    total_amount: string | number
-    receipt_count: number
-  }>
-  spending_by_week: Array<{ week: string; total_amount: string | number; receipt_count: number }>
-  spending_by_month: Array<{ month: string; total_amount: string | number; receipt_count: number }>
-  recent_receipts: Array<{ receipt_id: number; filename: string; amount: string | number | null }>
-}
-
 export interface TransactionFilters {
   payer_name?: string
   transaction_id?: string
@@ -281,13 +217,23 @@ export async function listReceipts(filters: ReceiptFilters = {}): Promise<Receip
   return data
 }
 
+export async function getReceiptFilterSummary(filters: ReceiptFilters = {}): Promise<ReceiptFilterSummary> {
+  const { data } = await api.get<ReceiptFilterSummary>('/receipts/filter-summary', { params: filters })
+  return data
+}
+
 export async function listCategories(): Promise<ReceiptCategory[]> {
   const { data } = await api.get<ReceiptCategory[]>('/categories')
   return data
 }
 
+export async function getCategoryFieldPreset(name: string): Promise<CategoryFieldDefinition[]> {
+  const { data } = await api.get<CategoryFieldDefinition[]>('/categories/presets', { params: { name } })
+  return data
+}
+
 export async function createCategory(
-  category: Pick<ReceiptCategory, 'name' | 'description' | 'color'>,
+  category: Pick<ReceiptCategory, 'name' | 'description' | 'color'> & { fields?: CategoryFieldDefinition[] },
 ): Promise<ReceiptCategory> {
   const { data } = await api.post<ReceiptCategory>('/categories', category)
   return data
@@ -295,9 +241,17 @@ export async function createCategory(
 
 export async function updateCategory(
   id: number,
-  category: Pick<ReceiptCategory, 'name' | 'description' | 'color'>,
+  category: Pick<ReceiptCategory, 'name' | 'description' | 'color'> & { fields?: CategoryFieldDefinition[] },
 ): Promise<ReceiptCategory> {
   const { data } = await api.patch<ReceiptCategory>(`/categories/${id}`, category)
+  return data
+}
+
+export async function updateCategoryFields(
+  id: number,
+  fields: CategoryFieldDefinition[],
+): Promise<ReceiptCategory> {
+  const { data } = await api.put<ReceiptCategory>(`/categories/${id}/fields`, { fields })
   return data
 }
 
@@ -313,9 +267,13 @@ export async function assignReceiptCategory(receiptId: number, categoryId: numbe
 export async function uploadReceipt(
   file: File,
   onProgress?: (percentage: number) => void,
+  categoryId?: number | null,
 ): Promise<Receipt> {
   const formData = new FormData()
   formData.append('file', file)
+  if (categoryId !== undefined && categoryId !== null) {
+    formData.append('category_id', String(categoryId))
+  }
   const { data } = await api.post<Receipt>('/receipts', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
     onUploadProgress: event => {
@@ -329,10 +287,14 @@ export async function uploadReceiptsBulk(
   files: File[],
   batchId?: string | null,
   onProgress?: (percentage: number) => void,
+  categoryId?: number | null,
 ): Promise<Receipt[]> {
   const formData = new FormData()
   for (const file of files) {
     formData.append('files', file)
+  }
+  if (categoryId !== undefined && categoryId !== null) {
+    formData.append('category_id', String(categoryId))
   }
   const { data } = await api.post<Receipt[]>('/receipts/bulk', formData, {
     params: batchId ? { batch_id: batchId } : undefined,
@@ -428,18 +390,53 @@ export async function getReceiptPreview(receiptId: number): Promise<Blob> {
 
 export type ReceiptExportScope = ReceiptFilters
 
+async function rethrowReadableBlobError(error: unknown): Promise<never> {
+  if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
+    try {
+      const text = await error.response.data.text()
+      const parsed = JSON.parse(text) as { detail?: unknown }
+      if (typeof parsed.detail === 'string') {
+        throw new Error(parsed.detail)
+      }
+    } catch (parseError) {
+      if (parseError instanceof Error && !(parseError instanceof SyntaxError)) {
+        throw parseError
+      }
+    }
+  }
+  throw error
+}
+
 export async function downloadReceiptPdfs(
   receiptIds: number[],
   includeRawText: boolean,
   scope: ReceiptExportScope = {},
 ): Promise<void> {
+  try {
+    const { data, headers } = await api.post<Blob>(
+      '/exports/receipts/pdf',
+      { ...(receiptIds.length ? { receipt_ids: receiptIds } : {}), ...scope, include_raw_text: includeRawText },
+      { responseType: 'blob' },
+    )
+    const disposition = headers['content-disposition'] as string | undefined
+    const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'consolidated-receipt-report.pdf'
+    saveBlob(data, filename)
+  } catch (error) {
+    await rethrowReadableBlobError(error)
+  }
+}
+
+export async function downloadGroupedTemplePdf(
+  receiptIds: number[],
+  scope: ReceiptExportScope = {},
+): Promise<void> {
   const { data, headers } = await api.post<Blob>(
-    '/exports/receipts/pdf',
-    { ...(receiptIds.length ? { receipt_ids: receiptIds } : {}), ...scope, include_raw_text: includeRawText },
+    '/exports/receipts/temple-pdf',
+    { ...(receiptIds.length ? { receipt_ids: receiptIds } : {}), ...scope, include_raw_text: false },
     { responseType: 'blob' },
   )
   const disposition = headers['content-disposition'] as string | undefined
-  const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'receipt-extractions.pdf'
+  const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'temple-donation-report.pdf'
   saveBlob(data, filename)
 }
 
@@ -517,47 +514,6 @@ export async function updateTransaction(id: number, payload: TransactionPayload)
 
 export async function deleteTransaction(id: number): Promise<void> {
   await api.delete(`/transactions/${id}`)
-}
-
-export async function getAnalyticsSummary(
-  filters: Pick<TransactionFilters, 'date_from' | 'date_to'> & { threshold?: string },
-): Promise<AnalyticsSummary> {
-  const { data } = await api.get<AnalyticsSummary>('/analytics/summary', { params: filters })
-  return data
-}
-
-export async function getSmartAnalytics(
-  filters: Pick<TransactionFilters, 'date_from' | 'date_to'> & {
-    category_id?: number
-    receipt_id?: number
-    payment_page?: number
-    payment_page_size?: number
-  },
-): Promise<SmartAnalytics> {
-  const { data } = await api.get<SmartAnalytics>('/analytics/smart', { params: filters })
-  return data
-}
-
-export async function getPaymentMethods(filters: Pick<TransactionFilters, 'date_from' | 'date_to'>): Promise<PaymentMethodSummary[]> {
-  const { data } = await api.get<PaymentMethodSummary[]>('/analytics/payment-methods', { params: filters })
-  return data
-}
-
-export async function getDailyCollections(filters: Pick<TransactionFilters, 'date_from' | 'date_to'>): Promise<CollectionSummary[]> {
-  const { data } = await api.get<CollectionSummary[]>('/analytics/daily', { params: filters })
-  return data
-}
-
-export async function getMonthlyCollections(filters: Pick<TransactionFilters, 'date_from' | 'date_to'>): Promise<CollectionSummary[]> {
-  const { data } = await api.get<CollectionSummary[]>('/analytics/monthly', { params: filters })
-  return data
-}
-
-export async function getCategoryAnalytics(
-  filters: ReceiptFilters = {},
-): Promise<CategoryAnalytics[]> {
-  const { data } = await api.get<CategoryAnalytics[]>('/analytics/categories', { params: filters })
-  return data
 }
 
 export function getErrorMessage(error: unknown, fallback: string): string {

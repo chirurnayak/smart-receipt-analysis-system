@@ -46,16 +46,57 @@ class ReceiptOut(BaseModel):
     category_name: str | None = None
 
 
+class CategoryFieldDefinition(BaseModel):
+    key: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    label: str = Field(min_length=1, max_length=100)
+    data_type: Literal["text", "number", "currency", "date"] = "text"
+    required: bool = False
+    display_order: int = Field(default=1, ge=0, le=500)
+    extract_by_ocr: bool = True
+    editable: bool = True
+    description: str = Field(default="", max_length=500)
+    synonyms: list[str] = Field(default_factory=list, max_length=20)
+
+
 class CategoryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=500)
     color: str = Field(default="#2859e8", pattern=r"^#[0-9A-Fa-f]{6}$")
+    fields: list[CategoryFieldDefinition] | None = Field(default=None, max_length=50)
+
+    @model_validator(mode="after")
+    def unique_field_keys(self):
+        if self.fields:
+            keys = [field.key for field in self.fields]
+            if len(keys) != len(set(keys)):
+                raise ValueError("Field keys must be unique within a category")
+        return self
 
 
 class CategoryUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     description: str | None = Field(default=None, max_length=500)
     color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    fields: list[CategoryFieldDefinition] | None = Field(default=None, max_length=50)
+
+    @model_validator(mode="after")
+    def unique_field_keys(self):
+        if self.fields:
+            keys = [field.key for field in self.fields]
+            if len(keys) != len(set(keys)):
+                raise ValueError("Field keys must be unique within a category")
+        return self
+
+
+class CategoryFieldsUpdate(BaseModel):
+    fields: list[CategoryFieldDefinition] = Field(max_length=50)
+
+    @model_validator(mode="after")
+    def unique_field_keys(self):
+        keys = [field.key for field in self.fields]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Field keys must be unique within a category")
+        return self
 
 
 class CategoryOut(BaseModel):
@@ -64,7 +105,16 @@ class CategoryOut(BaseModel):
     name: str
     description: str
     color: str
+    fields: list[CategoryFieldDefinition] = Field(default_factory=list)
     created_at: datetime
+
+
+class ReceiptFilterSummary(BaseModel):
+    matching_receipts: int
+    total_amount: Decimal
+    highest_amount: Decimal | None = None
+    lowest_amount: Decimal | None = None
+    unique_donors: int
 
 
 class ReceiptCategoryUpdate(BaseModel):
@@ -246,9 +296,13 @@ class ReceiptPdfRequest(BaseModel):
     date_to: datetime | None = None
     month: int | None = Field(default=None, ge=1, le=12)
     year: int | None = Field(default=None, ge=2000, le=2100)
+    amount: Decimal | None = Field(default=None, ge=0)
     amount_min: Decimal | None = Field(default=None, ge=0)
     amount_max: Decimal | None = Field(default=None, ge=0)
     merchant: str | None = Field(default=None, max_length=255)
+    donor: str | None = Field(default=None, max_length=255)
+    receipt_number: str | None = Field(default=None, max_length=120)
+    payment_method: str | None = Field(default=None, max_length=100)
     product: str | None = Field(default=None, max_length=255)
     status_filter: str | None = Field(default=None, max_length=50)
     include_raw_text: bool = False
@@ -266,9 +320,13 @@ class ReceiptPdfRequest(BaseModel):
             self.date_to,
             self.month,
             self.year,
+            self.amount is not None,
             self.amount_min is not None,
             self.amount_max is not None,
             self.merchant,
+            self.donor,
+            self.receipt_number,
+            self.payment_method,
             self.product,
             self.status_filter,
         )):

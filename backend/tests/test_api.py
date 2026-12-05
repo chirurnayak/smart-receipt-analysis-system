@@ -105,129 +105,7 @@ def test_transaction_crud_duplicate_and_filters(client, auth_headers):
     assert updated.status_code == 200
     assert updated.json()["payer_name"] == "Jane Doe"
     assert client.delete(f"/api/v1/transactions/{first['id']}", headers=auth_headers).status_code == 204
-
-
-def test_analytics_unique_payers_and_threshold(client, auth_headers):
-    for index, (payer, amount) in enumerate((("John Doe", "100.00"), (" john   doe ", "50.00"), ("Alice", "300.00"))):
-        client.post("/api/v1/transactions", json={
-            "payer_name": payer,
-            "transaction_id": f"T-AN-{index}",
-            "amount": amount,
-            "transaction_date": "2026-02-10T10:30:00",
-            "payment_method": "UPI",
-        }, headers=auth_headers)
-    summary = client.get("/api/v1/analytics/summary", params={"threshold": "200"}, headers=auth_headers)
-    assert summary.status_code == 200
-    data = summary.json()
-    assert data["unique_payers"] >= 2
-    assert data["payers_above_threshold"] >= 1
-    assert client.get("/api/v1/exports/excel", headers=auth_headers).status_code == 404
-    assert client.get("/api/v1/exports/pdf", headers=auth_headers).status_code == 404
-
-
-def test_smart_analytics_filters_and_excludes_flagged_duplicates(client, auth_headers):
-    category = client.post(
-        "/api/v1/categories",
-        headers=auth_headers,
-        json={"name": "Smart analytics test"},
-    ).json()
-    receipt = client.post(
-        "/api/v1/receipts",
-        headers=auth_headers,
-        files={"file": ("analytics-receipt.png", b"receipt", "image/png")},
-    ).json()
-    client.patch(
-        f"/api/v1/receipts/{receipt['id']}/category",
-        headers=auth_headers,
-        json={"category_id": category["id"]},
-    )
-    other_receipt = client.post(
-        "/api/v1/receipts",
-        headers=auth_headers,
-        files={"file": ("other-analytics-receipt.png", b"other", "image/png")},
-    ).json()
-
-    transaction = {
-        "receipt_id": receipt["id"],
-        "payer_name": "Analytics User",
-        "transaction_id": "SMART-TXN-1",
-        "amount": "125.50",
-        "transaction_date": "2026-03-15T10:00:00",
-        "payment_method": "UPI",
-    }
-    recorded = client.post("/api/v1/transactions", headers=auth_headers, json=transaction)
-    duplicate = client.post("/api/v1/transactions", headers=auth_headers, json=transaction)
-    previous_period = {
-        **transaction,
-        "transaction_id": "SMART-TXN-OLD",
-        "amount": "75.00",
-        "transaction_date": "2026-03-01T10:00:00",
-    }
-    client.post("/api/v1/transactions", headers=auth_headers, json=previous_period)
-    client.post(
-        "/api/v1/transactions",
-        headers=auth_headers,
-        json={
-            **transaction,
-            "receipt_id": other_receipt["id"],
-            "transaction_id": "SMART-TXN-OTHER",
-            "amount": "900.00",
-        },
-    )
-    assert recorded.json()["duplicate_status"] is False
-    assert duplicate.json()["duplicate_status"] is True
-
-    response = client.get(
-        "/api/v1/analytics/smart",
-        headers=auth_headers,
-        params={
-            "date_from": "2026-03-10T00:00:00",
-            "date_to": "2026-03-20T23:59:59",
-            "category_id": category["id"],
-            "receipt_id": receipt["id"],
-        },
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert data["summary"]["recorded_amount"] == 125.5
-    assert data["summary"]["transaction_count"] == 1
-    assert data["summary"]["possible_duplicates_excluded"] == 1
-    assert data["summary"]["comparison_period_amount"] == 75.0
-    assert len(data["receipts"]) == 1
-    assert data["receipts"][0]["receipt_id"] == receipt["id"]
-    assert data["receipts"][0]["recorded_amount"] == 125.5
-    assert data["payment_count"] == 2
-    assert data["payment_page"] == 1
-    assert len(data["payments"]) == 2
-    assert {payment["receipt_title"] for payment in data["payments"]} == {"analytics-receipt.png"}
-    assert data["payment_outcomes_tracked"] is False
-    assert data["refunds_tracked"] is False
-
-
-def test_smart_analytics_empty_ledger_does_not_infer_revenue(client):
-    registration = client.post(
-        "/api/v1/auth/register",
-        json={"name": "Empty Ledger", "email": "empty-ledger@example.com", "password": "password123"},
-    )
-    assert registration.status_code == 201
-    token = client.post(
-        "/api/v1/auth/login",
-        json={"email": "empty-ledger@example.com", "password": "password123"},
-    ).json()["access_token"]
-    response = client.get(
-        "/api/v1/analytics/smart",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["summary"]["recorded_amount"] == 0
-    assert data["summary"]["transaction_count"] == 0
-    assert data["summary"]["average_transaction_value"] is None
-    assert data["receipts"] == []
-    assert data["payments"] == []
-    assert data["payment_outcomes_tracked"] is False
-    assert data["refunds_tracked"] is False
+    assert client.get("/api/v1/analytics/summary", headers=auth_headers).status_code == 404
 
 
 def test_ocr_field_extraction_and_missing_fields():
@@ -396,28 +274,6 @@ def test_category_crud_assignment_filters_analytics_and_user_isolation(client, a
     assert filtered.status_code == 200
     assert [row["id"] for row in filtered.json()] == [first["id"]]
 
-    breakdown = client.get(
-        "/api/v1/analytics/categories",
-        headers=auth_headers,
-        params={
-            "category_id": category["id"],
-            "date_from": "2026-03-01T00:00:00",
-            "amount_min": "50",
-            "merchant": "Market",
-            "product": "milk",
-            "status_filter": "uploaded",
-        },
-    )
-    assert breakdown.status_code == 200
-    metrics = breakdown.json()[0]
-    assert metrics["receipt_count"] == 1
-    assert metrics["confirmed_receipt_count"] == 1
-    assert metrics["incomplete_receipt_count"] == 0
-    assert metrics["total_amount"] == 75.0
-    assert metrics["spending_by_month"][0]["month"] == "2026-03"
-    assert metrics["spending_by_week"][0]["week"].startswith("2026-")
-    assert metrics["recent_receipts"][0]["receipt_id"] == first["id"]
-
     registered = client.post(
         "/api/v1/auth/register",
         json={"name": "Other", "email": "other-category@example.com", "password": "password123"},
@@ -475,12 +331,13 @@ def test_filtered_receipt_pdf_export_includes_category_scope(client, auth_header
         db.commit()
     finally:
         db.close()
-    incomplete_export = client.post(
+    unreviewed_export = client.post(
         "/api/v1/exports/receipts/pdf",
         headers=auth_headers,
         json={"category_id": category["id"]},
     )
-    assert incomplete_export.status_code == 409
+    assert unreviewed_export.status_code == 200
+    assert unreviewed_export.content.startswith(b"%PDF")
     db = SessionLocal()
     try:
         db.query(ReceiptExtraction).filter(

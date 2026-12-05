@@ -39,7 +39,7 @@ function AuthPanel({ onAuthenticated }: AuthPanelProps) {
           <div className="brand-icon">₹</div>
           <div>
             <h2>ReceiptIQ</h2>
-            <span>PAYMENT ANALYTICS</span>
+            <span>SMART RECEIPT OCR</span>
           </div>
         </div>
         <p className="eyebrow">{isRegistering ? 'CREATE ACCOUNT' : 'WELCOME BACK'}</p>

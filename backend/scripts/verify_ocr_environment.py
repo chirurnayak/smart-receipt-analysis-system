@@ -18,7 +18,9 @@ PACKAGES = (
     ("numpy", "numpy"),
     ("opencv-contrib-python", "cv2"),
     ("pytesseract", "pytesseract"),
-    ("pdf2image", "pdf2image"),
+    ("PyMuPDF", "pymupdf"),
+    ("weasyprint", "weasyprint"),
+    ("Jinja2", "jinja2"),
     ("easyocr", "easyocr"),
     ("paddlepaddle", "paddle"),
     ("paddleocr", "paddleocr"),
@@ -56,35 +58,25 @@ def resolve_tesseract(argument: str | None) -> Path | None:
     return standard_location if standard_location.is_file() else None
 
 
-def resolve_poppler(argument: str | None) -> Path | None:
-    configured = argument or os.environ.get("POPPLER_PATH")
-    if configured:
-        configured_path = Path(configured)
-        executable = configured_path / "pdftoppm.exe" if configured_path.is_dir() else configured_path
-        if executable.is_file():
-            return executable
-        resolved = shutil.which(configured)
-        if resolved:
-            return Path(resolved)
+def report_pdf_runtime() -> bool:
+    try:
+        import pymupdf as fitz
 
-    on_path = shutil.which("pdftoppm")
-    return Path(on_path) if on_path else None
+        print(f"PyMuPDF: {fitz.__doc__.splitlines()[0]}")
+    except Exception as exc:
+        print(f"PyMuPDF check: FAILED ({exc})")
+        return False
+    try:
+        from app.services.weasyprint_pdf import _configure_windows_dlls
 
+        _configure_windows_dlls()
+        import weasyprint
 
-def resolve_pdfinfo(argument: str | None) -> Path | None:
-    configured = argument or os.environ.get("POPPLER_PATH")
-    if configured:
-        configured_path = Path(configured)
-        if configured_path.is_dir():
-            executable = configured_path / "pdfinfo.exe"
-        elif configured_path.is_file():
-            executable = configured_path.parent / "pdfinfo.exe"
-        else:
-            executable = None
-        if executable and executable.is_file():
-            return executable
-    on_path = shutil.which("pdfinfo")
-    return Path(on_path) if on_path else None
+        print(f"WeasyPrint: {weasyprint.__version__}")
+    except Exception as exc:
+        print(f"WeasyPrint check: FAILED ({exc})")
+        return False
+    return True
 
 
 def report_tesseract(argument: str | None) -> bool:
@@ -120,26 +112,6 @@ def report_tesseract(argument: str | None) -> bool:
         return False
 
     return languages.returncode == 0 and {"eng", "kan"}.issubset(language_names)
-
-
-def report_poppler(argument: str | None) -> bool:
-    executable = resolve_poppler(argument)
-    pdfinfo = resolve_pdfinfo(argument)
-    if executable is None or pdfinfo is None:
-        missing = []
-        if executable is None:
-            missing.append("pdftoppm")
-        if pdfinfo is None:
-            missing.append("pdfinfo")
-        print(f"Poppler: NOT FOUND ({', '.join(missing)}; check PATH or POPPLER_PATH)")
-        return False
-
-    result = run_command([str(executable), "-v"])
-    output = (result.stdout or result.stderr).strip().splitlines()
-    print(f"Poppler pdftoppm: {executable}")
-    print(f"Poppler pdfinfo: {pdfinfo}")
-    print(f"Poppler version: {output[0] if output else 'unknown'}")
-    return result.returncode == 0
 
 
 def report_paddle_runtime() -> bool:
@@ -225,7 +197,6 @@ def report_model_caches() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tesseract-cmd", help="Path to tesseract.exe")
-    parser.add_argument("--poppler-path", help="Poppler bin directory or path to pdftoppm.exe")
     args = parser.parse_args()
 
     print(f"Python: {sys.version.split()[0]} ({sys.executable})")
@@ -256,8 +227,8 @@ def main() -> int:
 
     if not report_tesseract(args.tesseract_cmd):
         failures.append("Tesseract/eng/kan")
-    if not report_poppler(args.poppler_path):
-        failures.append("Poppler")
+    if not report_pdf_runtime():
+        failures.append("PyMuPDF/WeasyPrint")
     report_model_caches()
 
     if failures:

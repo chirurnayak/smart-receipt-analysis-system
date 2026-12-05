@@ -13,8 +13,11 @@ from ..auth import get_current_user
 from ..models import Category, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
 from ..database import get_db
 from ..schemas import ConsolidatedPdfRequest, ReceiptExcelRequest, ReceiptPdfRequest
+from .receipts import filter_receipts_query, resolve_receipt_path
 from ..services.export_service import (
+    consolidated_category_report_pdf,
     consolidated_receipt_pdf,
+    grouped_temple_pdf,
     receipt_documents_excel,
     receipt_documents_pdf,
 )
@@ -33,84 +36,39 @@ def _load_receipt_documents(
     date_to: datetime | None = None,
     month: int | None = None,
     year: int | None = None,
+    amount: Decimal | None = None,
     amount_min: Decimal | None = None,
     amount_max: Decimal | None = None,
     merchant: str | None = None,
+    donor: str | None = None,
+    receipt_number: str | None = None,
+    payment_method: str | None = None,
     product: str | None = None,
     status_filter: str | None = None,
-) -> list[tuple[Receipt, ReceiptExtraction]]:
-    query = db.query(Receipt).filter(Receipt.user_id == current_user.id)
+    require_reviewed: bool = True,
+    require_extraction: bool = True,
+) -> list[tuple[Receipt, ReceiptExtraction | None]]:
+    query = filter_receipts_query(
+        db=db,
+        user=current_user,
+        category_id=category_id,
+        uncategorized=uncategorized,
+        date_from=date_from,
+        date_to=date_to,
+        month=month,
+        year=year,
+        amount=amount,
+        amount_min=amount_min,
+        amount_max=amount_max,
+        merchant=merchant,
+        donor=donor,
+        receipt_number=receipt_number,
+        payment_method=payment_method,
+        product=product,
+        status_filter=status_filter,
+    )
     if receipt_ids:
         query = query.filter(Receipt.id.in_(receipt_ids))
-    if category_id is not None:
-        category = db.get(Category, category_id)
-        if category is None or category.user_id != current_user.id:
-            raise HTTPException(status_code=404, detail="Category not found")
-        query = query.filter(Receipt.category_id == category_id)
-    if uncategorized:
-        query = query.filter(Receipt.category_id.is_(None))
-    if status_filter:
-        query = query.filter(Receipt.processing_status == status_filter)
-    transaction_date_filters = []
-    upload_date_filters = []
-    if date_from is not None:
-        transaction_date_filters.append(Transaction.transaction_date >= date_from)
-        upload_date_filters.append(Receipt.upload_date >= date_from)
-    if date_to is not None:
-        transaction_date_filters.append(Transaction.transaction_date <= date_to)
-        upload_date_filters.append(Receipt.upload_date <= date_to)
-    if month is not None:
-        transaction_date_filters.append(func.strftime("%m", Transaction.transaction_date) == f"{month:02d}")
-        upload_date_filters.append(func.strftime("%m", Receipt.upload_date) == f"{month:02d}")
-    if year is not None:
-        transaction_date_filters.append(func.strftime("%Y", Transaction.transaction_date) == str(year))
-        upload_date_filters.append(func.strftime("%Y", Receipt.upload_date) == str(year))
-    if transaction_date_filters:
-        transaction_match = db.query(Transaction.id).filter(
-            Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
-            *transaction_date_filters,
-        ).exists()
-        has_transaction = db.query(Transaction.id).filter(
-            Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
-        ).exists()
-        query = query.filter(or_(transaction_match, and_(~has_transaction, *upload_date_filters)))
-    if amount_min is not None or amount_max is not None:
-        amount_query = db.query(Transaction.id).filter(
-            Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
-        )
-        if amount_min is not None:
-            amount_query = amount_query.filter(Transaction.amount >= amount_min)
-        if amount_max is not None:
-            amount_query = amount_query.filter(Transaction.amount <= amount_max)
-        query = query.filter(amount_query.exists())
-    if merchant:
-        term = f"%{merchant.strip()}%"
-        transaction_match = db.query(Transaction.id).filter(
-            Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
-            Transaction.payer_name.ilike(term),
-        ).exists()
-        extraction_match = db.query(ReceiptExtraction.id).filter(
-            ReceiptExtraction.receipt_id == Receipt.id,
-            ReceiptExtraction.user_id == current_user.id,
-            ReceiptExtraction.fields_json.ilike(term),
-        ).exists()
-        query = query.filter(or_(transaction_match, extraction_match))
-    if product:
-        item_match = (
-            db.query(ReceiptLineItem.id)
-            .join(ReceiptExtraction, ReceiptLineItem.extraction_id == ReceiptExtraction.id)
-            .filter(
-                ReceiptExtraction.receipt_id == Receipt.id,
-                ReceiptExtraction.user_id == current_user.id,
-                ReceiptLineItem.description.ilike(f"%{product.strip()}%"),
-            )
-            .exists()
-        )
-        query = query.filter(item_match)
     receipts = query.order_by(Receipt.upload_date.desc()).limit(501).all()
     if receipt_ids and len(receipts) != len(receipt_ids):
         raise HTTPException(status_code=404, detail="One or more receipts were not found")
@@ -118,22 +76,26 @@ def _load_receipt_documents(
         raise HTTPException(status_code=422, detail="Limit filtered exports to 500 receipts")
     if not receipts:
         raise HTTPException(status_code=404, detail="No receipts match the export filters")
-    receipt_ids = [receipt.id for receipt in receipts]
+    ordered_ids = (
+        [rid for rid in receipt_ids if any(r.id == rid for r in receipts)]
+        if receipt_ids
+        else [receipt.id for receipt in receipts]
+    )
 
     extractions = db.query(ReceiptExtraction).filter(
         ReceiptExtraction.user_id == current_user.id,
-        ReceiptExtraction.receipt_id.in_(receipt_ids),
+        ReceiptExtraction.receipt_id.in_(ordered_ids),
     ).all()
     extraction_by_receipt = {item.receipt_id: item for item in extractions}
-    if len(extraction_by_receipt) != len(receipt_ids):
+    if require_extraction and len(extraction_by_receipt) != len(ordered_ids):
         raise HTTPException(status_code=409, detail="Run OCR and save extraction for every selected receipt before exporting")
-    if any(extraction.status != "reviewed" for extraction in extraction_by_receipt.values()):
+    if require_reviewed and any(extraction.status != "reviewed" for extraction in extraction_by_receipt.values()):
         raise HTTPException(status_code=409, detail="Review and save every receipt extraction before exporting")
 
     receipt_by_id = {receipt.id: receipt for receipt in receipts}
     return [
-        (receipt_by_id[receipt_id], extraction_by_receipt[receipt_id])
-        for receipt_id in receipt_ids
+        (receipt_by_id[receipt_id], extraction_by_receipt.get(receipt_id))
+        for receipt_id in ordered_ids
     ]
 
 
@@ -153,27 +115,40 @@ def export_receipt_pdf(
         payload.date_to,
         payload.month,
         payload.year,
+        payload.amount,
         payload.amount_min,
         payload.amount_max,
         payload.merchant,
+        payload.donor,
+        payload.receipt_number,
+        payload.payment_method,
         payload.product,
         payload.status_filter,
+        require_reviewed=False,
+        require_extraction=False,
     )
+    file_items = [
+        (receipt.original_filename, resolve_receipt_path(receipt.file_path))
+        for receipt, _ in documents
+    ]
     try:
-        output = receipt_documents_pdf(
+        output, warnings = consolidated_category_report_pdf(
             documents,
-            payload.include_raw_text,
-            payload.date_from,
-            payload.date_to,
-            payload.month,
-            payload.year,
+            file_items=file_items,
+            include_raw_text=payload.include_raw_text,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            append_originals=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    headers = {"Content-Disposition": 'attachment; filename="consolidated-receipt-report.pdf"'}
+    if warnings:
+        headers["X-Export-Warnings"] = "; ".join(warnings)[:500]
     return StreamingResponse(
         output,
         media_type="application/pdf",
-        headers={"Content-Disposition": 'attachment; filename="receipt-extractions.pdf"'},
+        headers=headers,
     )
 
 
@@ -193,9 +168,13 @@ def export_receipt_excel(
         payload.date_to,
         payload.month,
         payload.year,
+        payload.amount,
         payload.amount_min,
         payload.amount_max,
         payload.merchant,
+        payload.donor,
+        payload.receipt_number,
+        payload.payment_method,
         payload.product,
         payload.status_filter,
     )
@@ -211,6 +190,48 @@ def export_receipt_excel(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="receipt-extractions.xlsx"'},
+    )
+
+
+@router.post("/receipts/temple-pdf")
+def export_grouped_temple_pdf(
+    payload: ReceiptPdfRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    documents = _load_receipt_documents(
+        payload.receipt_ids,
+        db,
+        current_user,
+        payload.category_id,
+        payload.uncategorized,
+        payload.date_from,
+        payload.date_to,
+        payload.month,
+        payload.year,
+        payload.amount,
+        payload.amount_min,
+        payload.amount_max,
+        payload.merchant,
+        payload.donor,
+        payload.receipt_number,
+        payload.payment_method,
+        payload.product,
+        payload.status_filter,
+        require_reviewed=False,
+    )
+    try:
+        output = grouped_temple_pdf(
+            documents,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return StreamingResponse(
+        output,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="temple-donation-report.pdf"'},
     )
 
 

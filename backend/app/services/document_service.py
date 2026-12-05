@@ -66,6 +66,55 @@ def combine_documents_to_pdf(paths: list[Path]) -> BytesIO:
     return output
 
 
+SUPPORTED_EXPORT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
+
+
+def combine_valid_documents_to_pdf(
+    items: list[tuple[str, Path]],
+) -> tuple[BytesIO | None, list[str]]:
+    """Combine supported image and PDF files in order, reporting per-file issues."""
+    writer = PdfWriter()
+    warnings: list[str] = []
+    added_pages = 0
+
+    for label, path in items:
+        if not path.is_file():
+            warnings.append(f"{label}: original file not found")
+            continue
+        suffix = path.suffix.lower()
+        if suffix not in SUPPORTED_EXPORT_EXTENSIONS:
+            warnings.append(f"{label}: unsupported file type ({suffix or 'unknown'})")
+            continue
+        if suffix == ".pdf":
+            try:
+                reader = PdfReader(str(path), strict=False)
+                if reader.is_encrypted:
+                    warnings.append(f"{label}: encrypted PDF cannot be merged")
+                    continue
+                if not reader.pages:
+                    warnings.append(f"{label}: PDF contains no pages")
+                    continue
+                for page in reader.pages:
+                    writer.add_page(page)
+                    added_pages += 1
+            except (PdfReadError, OSError) as exc:
+                warnings.append(f"{label}: unable to read PDF ({exc})")
+        else:
+            try:
+                reader = PdfReader(_image_pdf(path), strict=False)
+                writer.add_page(reader.pages[0])
+                added_pages += 1
+            except (ValueError, PdfReadError, OSError) as exc:
+                warnings.append(f"{label}: unable to convert image ({exc})")
+
+    if added_pages == 0:
+        return None, warnings
+    output = BytesIO()
+    writer.write(output)
+    output.seek(0)
+    return output, warnings
+
+
 def append_source_pdf(report: BytesIO, source_pdf_path: Path) -> BytesIO:
     report.seek(0)
     source_reader = PdfReader(str(source_pdf_path), strict=False)

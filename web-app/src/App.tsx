@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import AuthPanel from './components/AuthPanel'
-import AnalyticsDashboard from './components/AnalyticsDashboard'
 import BulkUploadPanel from './components/BulkUploadPanel'
 import CategoriesPanel from './components/CategoriesPanel'
 import ReceiptReview from './components/ReceiptReview'
@@ -16,22 +15,19 @@ import {
   deleteReceipt,
   deleteTransaction,
   downloadReceipt,
+  downloadGroupedTemplePdf,
   downloadReceiptExcels,
   downloadReceiptPdfs,
-  getAnalyticsSummary,
-  getCategoryAnalytics,
   getCurrentUser,
   getErrorMessage,
-  getPaymentMethods,
+  getReceiptFilterSummary,
   listReceipts,
   listCategories,
   listTransactions,
   updateTransaction,
   updateGeminiOcrPreference,
-  type CategoryAnalytics,
-  type AnalyticsSummary,
-  type PaymentMethodSummary,
   type ReceiptCategory,
+  type ReceiptFilterSummary,
   type ReceiptFilters,
   type Receipt,
   type Transaction,
@@ -70,27 +66,18 @@ function App() {
   const [authChecking, setAuthChecking] = useState(() => hasValidStoredToken())
   const [receipts, setReceipts] = useState<Receipt[]>([])
   const [receiptSearchResults, setReceiptSearchResults] = useState<Receipt[] | null>(null)
+  const [receiptFilterSummary, setReceiptFilterSummary] = useState<ReceiptFilterSummary | null>(null)
   const [receiptFiltersApplied, setReceiptFiltersApplied] = useState<ReceiptFilters>({})
   const [categories, setCategories] = useState<ReceiptCategory[]>([])
-  const [categoryAnalytics, setCategoryAnalytics] = useState<CategoryAnalytics[]>([])
   const [transactions, setTransactions] = useState<Transaction[]>([])
-  const [summary, setSummary] = useState<AnalyticsSummary | null>(null)
-  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodSummary[]>([])
   const [activePage, setActivePage] = useState(() => {
     const savedPage = sessionStorage.getItem('receiptiq_active_page')
-    if (savedPage && ['Dashboard', 'Upload Receipt', 'All Receipts', 'Categories', 'OCR Review', 'Analytics'].includes(savedPage)) {
+    if (savedPage && ['Dashboard', 'Upload Receipt', 'All Receipts', 'Categories', 'OCR Review'].includes(savedPage)) {
       return savedPage
     }
     return 'Dashboard'
   })
   const [payerSearch, setPayerSearch] = useState('')
-  const [transactionIdSearch, setTransactionIdSearch] = useState('')
-  const [paymentMethodFilter, setPaymentMethodFilter] = useState('')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo] = useState('')
-  const [amountMin, setAmountMin] = useState('')
-  const [amountMax, setAmountMax] = useState('')
-  const [threshold, setThreshold] = useState('')
   const [page, setPage] = useState(1)
   const [receiptFilters, setReceiptFilters] = useState<ReceiptFilters>({})
   const [selectedReceiptForReview, setSelectedReceiptForReview] = useState<number | null>(() => {
@@ -115,10 +102,7 @@ function App() {
       setReceipts([])
       setReceiptSearchResults(null)
       setCategories([])
-      setCategoryAnalytics([])
       setTransactions([])
-      setSummary(null)
-      setPaymentMethods([])
       setSelectedReceiptForReview(null)
       setSelectedReceiptIds([])
       setDraft(null)
@@ -132,15 +116,9 @@ function App() {
 
   const transactionFilters = useMemo<TransactionFilters>(() => ({
     payer_name: payerSearch.trim() || undefined,
-    transaction_id: transactionIdSearch.trim() || undefined,
-    date_from: dateBoundary(dateFrom),
-    date_to: dateBoundary(dateTo, true),
-    amount_min: amountMin || undefined,
-    amount_max: amountMax || undefined,
-    payment_method: paymentMethodFilter || undefined,
     page,
     page_size: 20,
-  }), [payerSearch, transactionIdSearch, dateFrom, dateTo, amountMin, amountMax, paymentMethodFilter, page])
+  }), [payerSearch, page])
 
   useEffect(() => {
     sessionStorage.setItem('receiptiq_active_page', activePage)
@@ -180,26 +158,16 @@ function App() {
   useEffect(() => {
     if (!user) return
     let active = true
-    const dateFilters = {
-      date_from: dateBoundary(dateFrom),
-      date_to: dateBoundary(dateTo, true),
-    }
     const timeout = window.setTimeout(() => {
       setDataLoading(true)
       Promise.all([
         listReceipts(),
         listCategories(),
-        getAnalyticsSummary({ ...dateFilters, threshold: threshold || '0' }),
-        getPaymentMethods(dateFilters),
-        getCategoryAnalytics(dateFilters),
       ])
-        .then(([receiptData, categoryData, analyticsData, methods, categoryStats]) => {
+        .then(([receiptData, categoryData]) => {
           if (!active) return
           setReceipts(receiptData)
           setCategories(categoryData)
-          setSummary(analyticsData)
-          setPaymentMethods(methods)
-          setCategoryAnalytics(categoryStats)
         })
         .catch(requestError => {
           if (active) setError(getErrorMessage(requestError, 'Could not load your account data.'))
@@ -212,7 +180,7 @@ function App() {
       active = false
       window.clearTimeout(timeout)
     }
-  }, [user, dateFrom, dateTo, threshold, refreshVersion])
+  }, [user, refreshVersion])
 
   useEffect(() => {
     if (!user) return
@@ -236,11 +204,9 @@ function App() {
     }
   }, [user, transactionFilters, refreshVersion])
 
-  const total = Number(summary?.total_amount || 0)
-  const transactionCount = summary?.transaction_count || 0
   const processedReceipts = receipts.filter(receipt => receipt.processing_status === 'processed').length
   const pendingReceipts = receipts.filter(receipt => receipt.processing_status !== 'processed').length
-  const isReceiptPage = activePage === 'All Receipts'
+  const isReceiptPage = activePage === 'All Receipts' || activePage === 'Dashboard'
 
   const filteredReceipts = useMemo(() => (receiptSearchResults || receipts).filter(receipt =>
     receipt.original_filename.toLowerCase().includes(payerSearch.toLowerCase()),
@@ -252,7 +218,6 @@ function App() {
     { name: 'All Receipts', icon: '▤' },
     { name: 'Categories', icon: '◉' },
     { name: 'OCR Review', icon: '⌕' },
-    { name: 'Analytics', icon: '◫' },
   ]
 
   function openTransactionForm(receiptId: number | null = null) {
@@ -289,7 +254,12 @@ function App() {
     setDataLoading(true)
     setError('')
     try {
-      setReceiptSearchResults(await listReceipts(receiptFilters))
+      const [filtered, summaryData] = await Promise.all([
+        listReceipts(receiptFilters),
+        getReceiptFilterSummary(receiptFilters),
+      ])
+      setReceiptSearchResults(filtered)
+      setReceiptFilterSummary(summaryData)
       setReceiptFiltersApplied({ ...receiptFilters })
     } catch (filterError) {
       setError(getErrorMessage(filterError, 'Could not filter receipts.'))
@@ -303,6 +273,7 @@ function App() {
     setReceiptFiltersApplied({})
     setPayerSearch('')
     setReceiptSearchResults(null)
+    setReceiptFilterSummary(null)
   }
 
   async function changeReceiptCategory(receiptId: number, value: string) {
@@ -352,7 +323,7 @@ function App() {
       closeTransactionForm()
       setPage(1)
       setRefreshVersion(value => value + 1)
-      setActivePage('Analytics')
+      setActivePage('All Receipts')
     } catch (saveError) {
       setError(getErrorMessage(saveError, 'Could not save this transaction.'))
     } finally {
@@ -416,7 +387,11 @@ function App() {
   }
 
   async function handleExportReceiptPdfs() {
-    if (selectedReceiptIds.length === 0) return
+    if (selectedReceiptIds.length === 0) {
+      setError('Select at least one receipt before exporting to PDF.')
+      return
+    }
+    if (actionLoading !== '') return
     setActionLoading('export-receipts-pdf')
     setError('')
     try {
@@ -443,6 +418,22 @@ function App() {
     }
   }
 
+  async function handleExportGroupedTemplePdf() {
+    const targetIds = selectedReceiptIds.length > 0
+      ? selectedReceiptIds
+      : filteredReceipts.map(receipt => receipt.id)
+    if (targetIds.length === 0) return
+    setActionLoading('export-temple-pdf')
+    setError('')
+    try {
+      await downloadGroupedTemplePdf(targetIds, receiptFiltersApplied)
+    } catch (exportError) {
+      setError(getErrorMessage(exportError, 'Could not generate grouped Temple PDF report.'))
+    } finally {
+      setActionLoading('')
+    }
+  }
+
   async function handleExportReceiptExcels() {
     if (selectedReceiptIds.length === 0) return
     setActionLoading('export-receipts-excel')
@@ -462,12 +453,9 @@ function App() {
     setReceipts([])
     setReceiptSearchResults(null)
     setCategories([])
-    setCategoryAnalytics([])
     setTransactions([])
     setSelectedReceiptForReview(null)
     setSelectedReceiptIds([])
-    setSummary(null)
-    setPaymentMethods([])
     setError('')
     closeTransactionForm()
   }
@@ -490,8 +478,6 @@ function App() {
   }
 
   const pageTitle = activePage === 'Dashboard' ? 'Dashboard' : activePage
-  const maxMethodAmount = Math.max(1, ...paymentMethods.map(method => Number(method.total_amount)))
-  const maxCategoryAmount = Math.max(1, ...categoryAnalytics.map(item => Number(item.total_amount)))
 
   return (
     <div className="app-layout">
@@ -500,7 +486,7 @@ function App() {
           <div className="brand-icon">₹</div>
           <div>
             <h2>ReceiptIQ</h2>
-            <span>PAYMENT ANALYTICS</span>
+            <span>SMART RECEIPT OCR</span>
           </div>
         </div>
 
@@ -609,152 +595,22 @@ function App() {
               categories={categories}
               onChanged={() => setRefreshVersion(value => value + 1)}
             />
-          ) : activePage === 'Analytics' ? (
-            <AnalyticsDashboard
-              categories={categories}
-              refreshVersion={refreshVersion}
-              onAddTransaction={() => openTransactionForm()}
-              onEditTransaction={handleEditTransaction}
-              onDeleteTransaction={handleDeleteTransaction}
-            />
           ) : (
             <>
               {activePage === 'Dashboard' && (
-                <section className="stats-grid">
-                  <div className="stat-card">
-                    <div className="stat-top"><span>Total Payments</span><span className="stat-icon blue">₹</span></div>
-                    <h2>{formatCurrency(total)}</h2>
-                    <p className="stat-foot">For the selected date range</p>
-                  </div>
-                  <div className="stat-card">
-                    <div className="stat-top"><span>Total Transactions</span><span className="stat-icon purple">▤</span></div>
-                    <h2>{transactionCount}</h2>
-                    <p className="stat-foot">Recorded transactions</p>
-                  </div>
-                  <div className="stat-card">
-                    <div className="stat-top"><span>Unique Payers</span><span className="stat-icon green">✓</span></div>
-                    <h2>{summary?.unique_payers || 0}</h2>
-                    <p className="stat-foot">Normalized payer names</p>
-                  </div>
-                  <div className="stat-card">
-                    <div className="stat-top"><span>Payers Above Threshold</span><span className="stat-icon orange">◷</span></div>
-                    <h2>{summary?.payers_above_threshold || 0}</h2>
-                    <p className="stat-foot">Threshold: {formatCurrency(Number(threshold || 0))}</p>
-                  </div>
-                </section>
-              )}
-
-              {activePage === 'Dashboard' && (
-                <section className="analytics-grid">
-                  <div className="panel chart-panel">
-                    <div className="section-heading">
-                      <div><h2>Payment Overview</h2><p>Collections by payment method</p></div>
-                      <span className="period-tag">FILTERED</span>
-                    </div>
-                    <div className="bar-chart">
-                      {paymentMethods.slice(0, 5).map((method, index) => {
-                        const amount = Number(method.total_amount)
-                        return (
-                          <div className="bar-item" key={method.payment_method}>
-                            <div className="bar-value">{formatCurrency(amount)}</div>
-                            <div className="bar-track">
-                              <div className={`bar-fill bar-${index}`} style={{ height: `${Math.max(4, (amount / maxMethodAmount) * 100)}%` }} />
-                            </div>
-                            <span>{method.payment_method}</span>
-                          </div>
-                        )
-                      })}
-                      {paymentMethods.length === 0 && <div className="empty-state">No payments in this date range.</div>}
-                    </div>
-                  </div>
-                  <div className="panel breakdown-panel">
-                    <div className="section-heading">
-                      <div><h2>Receipt Status</h2><p>OCR processing summary</p></div>
-                    </div>
-                    <div className="status-circle"><div><strong>{receipts.length}</strong><span>Total</span></div></div>
-                    <div className="status-legend">
-                      <div><span className="legend-dot verified-dot" /> Processed <strong>{processedReceipts}</strong></div>
-                      <div><span className="legend-dot pending-dot" /> Needs review <strong>{pendingReceipts}</strong></div>
-                    </div>
-                  </div>
-                </section>
-              )}
-
-              {activePage === 'Dashboard' && (
-                <section className="panel category-analytics-panel">
+                <section className="panel breakdown-panel">
                   <div className="section-heading">
-                    <div><h2>Category spending</h2><p>Confirmed receipt totals only; incomplete receipts are listed separately.</p></div>
-                    <button className="text-button" onClick={() => setActivePage('Categories')}>Manage categories →</button>
+                    <div><h2>Receipt Status</h2><p>OCR processing summary across your uploaded receipts</p></div>
+                    <div className="section-actions">
+                      <button className="secondary-button" onClick={() => setActivePage('Categories')}>Manage categories</button>
+                      <button className="text-button" onClick={() => setActivePage('All Receipts')}>Filter &amp; export receipts →</button>
+                    </div>
                   </div>
-                  <div className="category-analytics-list">
-                    {categoryAnalytics.map(category => {
-                      return (
-                        <article className="category-analytics-row" key={category.category_id ?? 'uncategorized'}>
-                          <span className="category-swatch" style={{ backgroundColor: category.color }} />
-                          <div className="category-analytics-info">
-                            <strong>{category.category_name}</strong>
-                            <span>{category.confirmed_receipt_count} confirmed · {category.incomplete_receipt_count} incomplete</span>
-                            <div className="category-meter"><span style={{ width: `${Math.max(3, Number(category.total_amount) / maxCategoryAmount * 100)}%`, backgroundColor: category.color }} /></div>
-                            <small>
-                              Average {formatCurrency(Number(category.average_amount))} ·
-                              High {formatCurrency(Number(category.highest_amount))} ·
-                              Low {formatCurrency(Number(category.lowest_amount))}
-                            </small>
-                            <small>
-                              This week {formatCurrency(Number(category.spending_by_week.at(-1)?.total_amount || 0))} ·
-                              This month {formatCurrency(Number(category.spending_by_month.at(-1)?.total_amount || 0))}
-                            </small>
-                            {category.spending_over_time.length > 0 && (
-                              <div className="category-trend">
-                                {category.spending_over_time.slice(-7).map(day => {
-                                  const peak = Math.max(1, ...category.spending_over_time.map(item => Number(item.total_amount)))
-                                  return (
-                                    <span
-                                      key={day.date}
-                                      title={`${day.date}: ${formatCurrency(Number(day.total_amount))}`}
-                                      style={{ height: `${Math.max(4, Number(day.total_amount) / peak * 30)}px`, backgroundColor: category.color }}
-                                    />
-                                  )
-                                })}
-                              </div>
-                            )}
-                            {category.spending_by_month.length > 0 && (
-                              <div className="category-period-trend" aria-label="Monthly category spending">
-                                {category.spending_by_month.slice(-6).map(month => {
-                                  const peak = Math.max(1, ...category.spending_by_month.map(item => Number(item.total_amount)))
-                                  return (
-                                    <span key={month.month}>
-                                      <i
-                                        title={`${month.month}: ${formatCurrency(Number(month.total_amount))}`}
-                                        style={{ height: `${Math.max(3, Number(month.total_amount) / peak * 24)}px`, backgroundColor: category.color }}
-                                      />
-                                      <small>{month.month.slice(5)}</small>
-                                    </span>
-                                  )
-                                })}
-                              </div>
-                            )}
-                            {category.recent_receipts.length > 0 && (
-                              <div className="category-recent-receipts">
-                                {category.recent_receipts.map(receipt => (
-                                  <button
-                                    className="text-button"
-                                    key={receipt.receipt_id}
-                                    onClick={() => openReceiptReview(receipt.receipt_id)}
-                                    title={receipt.filename}
-                                  >
-                                    {receipt.filename}
-                                    {receipt.amount !== null ? ` · ${formatCurrency(Number(receipt.amount))}` : ' · amount pending'}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                          <strong>{formatCurrency(Number(category.total_amount))}</strong>
-                        </article>
-                      )
-                    })}
-                    {categoryAnalytics.length === 0 && <div className="empty-state">No receipts match this date range.</div>}
+                  <div className="status-legend">
+                    <div><span className="legend-dot verified-dot" /> Total receipts <strong>{receipts.length}</strong></div>
+                    <div><span className="legend-dot verified-dot" /> Processed <strong>{processedReceipts}</strong></div>
+                    <div><span className="legend-dot pending-dot" /> Needs review <strong>{pendingReceipts}</strong></div>
+                    <div><span className="legend-dot verified-dot" /> Categories <strong>{categories.length}</strong></div>
                   </div>
                 </section>
               )}
@@ -783,38 +639,6 @@ function App() {
                       }}
                     />
                   </div>
-                  {!isReceiptPage && (
-                    <>
-                      <input className="filter-input" placeholder="Transaction ID" value={transactionIdSearch} onChange={event => {
-                        setTransactionIdSearch(event.target.value)
-                        setPage(1)
-                      }} />
-                      <input className="filter-input" type="date" aria-label="From date" value={dateFrom} onChange={event => {
-                        setDateFrom(event.target.value)
-                        setPage(1)
-                      }} />
-                      <input className="filter-input" type="date" aria-label="To date" value={dateTo} onChange={event => {
-                        setDateTo(event.target.value)
-                        setPage(1)
-                      }} />
-                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Min amount" value={amountMin} onChange={event => {
-                        setAmountMin(event.target.value)
-                        setPage(1)
-                      }} />
-                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Max amount" value={amountMax} onChange={event => {
-                        setAmountMax(event.target.value)
-                        setPage(1)
-                      }} />
-                      <select value={paymentMethodFilter} onChange={event => {
-                        setPaymentMethodFilter(event.target.value)
-                        setPage(1)
-                      }}>
-                        <option value="">All payment methods</option>
-                        {paymentMethods.map(method => <option key={method.payment_method} value={method.payment_method}>{method.payment_method}</option>)}
-                      </select>
-                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Payer threshold" value={threshold} onChange={event => setThreshold(event.target.value)} />
-                    </>
-                  )}
                   {isReceiptPage && (
                     <>
                       <select
@@ -838,6 +662,10 @@ function App() {
                         ...current,
                         date_to: dateBoundary(event.target.value, true),
                       }))} />
+                      <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Exact amount" value={receiptFilters.amount || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        amount: event.target.value || undefined,
+                      }))} />
                       <input className="filter-input amount-filter" type="number" min="0" step="0.01" placeholder="Min amount" value={receiptFilters.amount_min || ''} onChange={event => setReceiptFilters(current => ({
                         ...current,
                         amount_min: event.target.value || undefined,
@@ -846,9 +674,21 @@ function App() {
                         ...current,
                         amount_max: event.target.value || undefined,
                       }))} />
-                      <input className="filter-input" placeholder="Merchant" value={receiptFilters.merchant || ''} onChange={event => setReceiptFilters(current => ({
+                      <input className="filter-input" placeholder="Merchant / Temple" value={receiptFilters.merchant || ''} onChange={event => setReceiptFilters(current => ({
                         ...current,
                         merchant: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input" placeholder="Donor / Person" value={receiptFilters.donor || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        donor: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input" placeholder="Receipt number" value={receiptFilters.receipt_number || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        receipt_number: event.target.value || undefined,
+                      }))} />
+                      <input className="filter-input" placeholder="Payment method" value={receiptFilters.payment_method || ''} onChange={event => setReceiptFilters(current => ({
+                        ...current,
+                        payment_method: event.target.value || undefined,
                       }))} />
                       <input className="filter-input" placeholder="Product / item" value={receiptFilters.product || ''} onChange={event => setReceiptFilters(current => ({
                         ...current,
@@ -912,13 +752,30 @@ function App() {
                       <button
                         className="primary-button"
                         onClick={handleExportReceiptPdfs}
-                        disabled={selectedReceiptIds.length === 0 || actionLoading !== ''}
+                        disabled={actionLoading !== ''}
                       >
                         {actionLoading === 'export-receipts-pdf' ? 'Generating PDF…' : `Export ${selectedReceiptIds.length || ''} selected PDF`}
+                      </button>
+                      <button
+                        className="secondary-button"
+                        onClick={() => void handleExportGroupedTemplePdf()}
+                        disabled={(selectedReceiptIds.length === 0 && filteredReceipts.length === 0) || actionLoading !== ''}
+                      >
+                        {actionLoading === 'export-temple-pdf' ? 'Generating Temple PDF…' : 'Grouped Temple PDF'}
                       </button>
                     </>
                   )}
                 </div>
+
+                {isReceiptPage && receiptFilterSummary !== null && (
+                  <div className="filter-summary-bar" role="status">
+                    <span><strong>{receiptFilterSummary.matching_receipts}</strong> matching receipt(s)</span>
+                    <span>Total: <strong>{formatCurrency(Number(receiptFilterSummary.total_amount || 0))}</strong></span>
+                    <span>Highest: <strong>{receiptFilterSummary.highest_amount !== null ? formatCurrency(Number(receiptFilterSummary.highest_amount)) : '—'}</strong></span>
+                    <span>Lowest: <strong>{receiptFilterSummary.lowest_amount !== null ? formatCurrency(Number(receiptFilterSummary.lowest_amount)) : '—'}</strong></span>
+                    <span>Unique donors: <strong>{receiptFilterSummary.unique_donors}</strong></span>
+                  </div>
+                )}
 
                 <div className="table-wrapper">
                   <table>

@@ -200,11 +200,15 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
   }
 
   async function runOcr() {
-    if (receiptId === null || templateId === null) return
+    if (receiptId === null || (!selectedReceipt?.category_id && templateId === null)) return
     setWorking('ocr')
     setError('')
     try {
-      const data = await scanReceipt(receiptId, language, templateId)
+      const data = await scanReceipt(
+        receiptId,
+        language,
+        selectedReceipt?.category_id ? undefined : (templateId ?? undefined),
+      )
       setResult(data)
       setFields(data.fields)
       setItems(data.items)

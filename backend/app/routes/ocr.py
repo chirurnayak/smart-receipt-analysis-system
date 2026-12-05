@@ -32,6 +32,11 @@ from ..schemas import (
     ReceiptLineItemData,
     SaveReceiptExtraction,
 )
+from ..services.category_fields import (
+    default_fields_for_category,
+    parse_category_fields_json,
+    sync_extraction_summary_columns,
+)
 from ..services.extraction_service import (
     DEFAULT_FIELDS,
     extract_configured_fields,
@@ -320,12 +325,65 @@ def delete_extraction_template(
     db.commit()
 
 
+def _category_extraction_config(receipt: Receipt) -> tuple[list[dict] | None, list[dict] | None, str | None]:
+    if not receipt.category:
+        return None, None, None
+    all_fields = parse_category_fields_json(getattr(receipt.category, "fields_json", None))
+    if not all_fields and getattr(receipt.category, "fields_json", "[]") == "[]":
+        all_fields = default_fields_for_category(receipt.category.name)
+    if not all_fields:
+        return None, None, receipt.category.name
+    ocr_fields = [
+        {
+            "key": field["key"],
+            "label": field["label"],
+            "data_type": field.get("data_type", "text"),
+            "enabled": True,
+            "description": field.get("description", ""),
+            "synonyms": field.get("synonyms", []),
+        }
+        for field in all_fields
+        if field.get("extract_by_ocr", True)
+    ]
+    return all_fields, ocr_fields, receipt.category.name
+
+
+def _order_and_complete_category_fields(
+    extracted_fields: list[dict],
+    category_fields: list[dict],
+) -> list[dict]:
+    by_key = {field["key"]: field for field in extracted_fields}
+    ordered: list[dict] = []
+    seen_keys: set[str] = set()
+    for cfg in category_fields:
+        key = cfg["key"]
+        seen_keys.add(key)
+        if key in by_key:
+            item = dict(by_key[key])
+            item["label"] = cfg["label"]
+            item["section"] = item.get("section") or infer_section(key, cfg["label"])
+            ordered.append(item)
+        else:
+            ordered.append({
+                "key": key,
+                "label": cfg["label"],
+                "section": infer_section(key, cfg["label"]),
+                "value": None,
+                "confidence": "not_found",
+            })
+    for field in extracted_fields:
+        if field["key"] not in seen_keys:
+            ordered.append(field)
+    return ordered
+
+
 def _process_receipt(
     receipt: Receipt,
     template: ExtractionTemplate,
     db: Session,
     current_user: User,
     language: str,
+    use_category_fields: bool = False,
 ) -> OcrResult:
     path = resolve_receipt_path(receipt.file_path)
     if not path.is_file():
@@ -333,9 +391,13 @@ def _process_receipt(
         db.commit()
         raise OCRProcessingError("Receipt file not found")
 
-    definitions = _template_fields(template)
+    category_all_fields, category_ocr_fields, category_doc_type = (
+        _category_extraction_config(receipt) if use_category_fields else (None, None, None)
+    )
+    definitions = category_ocr_fields if category_ocr_fields is not None else _template_fields(template)
+    document_type = category_doc_type or template.document_type
     warnings = []
-    handwritten = _is_handwritten_document(template.document_type)
+    handwritten = _is_handwritten_document(document_type)
     primary_engine = _primary_ocr_engine(language, handwritten)
     primary_result, primary_error = _recognize_with_engine(path, primary_engine, language)
     if primary_result is not None:
@@ -356,7 +418,7 @@ def _process_receipt(
 
     if not primary_is_confident and current_user.gemini_ocr_enabled:
         try:
-            gemini_result = extract_with_gemini(path, definitions, template.document_type)
+            gemini_result = extract_with_gemini(path, definitions, document_type)
             raw_text = gemini_result["raw_text"]
             result_engine = "gemini"
             fields = gemini_result["fields"]
@@ -448,6 +510,9 @@ def _process_receipt(
             items,
         )
 
+    if category_all_fields:
+        fields = _order_and_complete_category_fields(fields, category_all_fields)
+
     usable_raw_text = re.sub(r"(?m)^--- Page \d+ ---\s*$", "", raw_text)
     usable_raw_text = usable_raw_text.replace("[Page could not be rendered]", "").strip()
     has_usable_data = bool(
@@ -478,6 +543,7 @@ def _process_receipt(
     extraction.status = "needs_review"
     extraction.fields_json = json.dumps(fields, ensure_ascii=False)
     extraction.warnings_json = json.dumps(warnings, ensure_ascii=False)
+    sync_extraction_summary_columns(extraction, fields)
     extraction.items.clear()
     for position, item in enumerate(items):
         extraction.items.append(ReceiptLineItem(position=position, **item))
@@ -506,7 +572,14 @@ def scan_receipt(
     receipt = _owned_receipt(receipt_id, db, current_user)
     template = _owned_template(template_id, db, current_user) if template_id else _default_template(db, current_user)
     try:
-        return _process_receipt(receipt, template, db, current_user, language)
+        return _process_receipt(
+            receipt,
+            template,
+            db,
+            current_user,
+            language,
+            use_category_fields=(template_id is None and receipt.category_id is not None),
+        )
     except (OCRProcessingError, OSError) as exc:
         receipt.processing_status = "failed"
         db.commit()
@@ -578,7 +651,14 @@ def scan_receipt_batch(
     results = []
     for receipt in receipts:
         try:
-            results.append(_process_receipt(receipt, template, db, current_user, language))
+            results.append(_process_receipt(
+                receipt,
+                template,
+                db,
+                current_user,
+                language,
+                use_category_fields=(template_id is None and receipt.category_id is not None),
+            ))
         except (OCRProcessingError, OSError) as exc:
             receipt.processing_status = "failed"
             db.commit()
@@ -627,7 +707,7 @@ def get_receipt_extraction(
 
 def _amount_value(fields: list[dict]) -> Decimal | None:
     for field in fields:
-        if field["key"] not in {"total_amount", "amount"} or not field.get("value"):
+        if field["key"] not in {"amount_in_digits", "total_amount", "grand_total", "amount"} or not field.get("value"):
             continue
         if field.get("confidence") not in {"high", "manual"}:
             return None
@@ -642,7 +722,7 @@ def _amount_value(fields: list[dict]) -> Decimal | None:
 
 def _date_value(fields: list[dict]) -> datetime | None:
     for field in fields:
-        if field["key"] not in {"date", "transaction_date"} or not field.get("value"):
+        if field["key"] not in {"receipt_date", "date", "transaction_date"} or not field.get("value"):
             continue
         if field.get("confidence") not in {"high", "manual"}:
             return None
@@ -662,10 +742,16 @@ def _sync_transaction(
         return False
 
     values = {field["key"]: field.get("value") for field in fields}
-    payer_name = values.get("payer_name") or values.get("merchant_name")
-    transaction_id = values.get("transaction_id")
+    payer_name = (
+        values.get("donor_name")
+        or values.get("payer_name")
+        or values.get("temple_name")
+        or values.get("organization_name")
+        or values.get("merchant_name")
+    )
+    transaction_id = values.get("transaction_id") or values.get("receipt_number")
     payment_method = values.get("payment_method")
-    reference_number = values.get("reference_number")
+    reference_number = values.get("reference_number") or values.get("receipt_number")
     transaction = (
         db.query(Transaction)
         .filter(Transaction.user_id == user.id, Transaction.receipt_id == receipt.id)
@@ -727,6 +813,7 @@ def save_receipt_extraction(
     extraction.template_id = selected_template_id
     extraction.fields_json = json.dumps(field_values, ensure_ascii=False)
     extraction.status = "reviewed"
+    sync_extraction_summary_columns(extraction, field_values)
     extraction.items.clear()
     for position, item in enumerate(payload.items):
         extraction.items.append(

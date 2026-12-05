@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from decimal import Decimal
 import mimetypes
@@ -5,7 +6,7 @@ import os
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
@@ -13,7 +14,8 @@ from sqlalchemy.orm import Session
 from ..auth import get_current_user
 from ..database import BACKEND_DIR, get_db
 from ..models import Category, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
-from ..schemas import ReceiptBatchSummary, ReceiptCategoryUpdate, ReceiptOut
+from ..schemas import ReceiptBatchSummary, ReceiptCategoryUpdate, ReceiptFilterSummary, ReceiptOut
+from ..services.category_fields import sync_extraction_summary_columns
 from ..services.document_service import combine_documents_to_pdf
 
 
@@ -61,18 +63,30 @@ def validate_and_save(upload: UploadFile) -> tuple[str, str]:
     return original_name, stored_name
 
 
+def _validate_category_id(db: Session, user: User, category_id: int | None) -> int | None:
+    if category_id is None:
+        return None
+    category = db.get(Category, category_id)
+    if category is None or category.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Category not found")
+    return category.id
+
+
 @router.post("", response_model=ReceiptOut, status_code=status.HTTP_201_CREATED)
 def upload_receipt(
     file: UploadFile = File(...),
+    category_id: int | None = Form(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    validated_category_id = _validate_category_id(db, current_user, category_id)
     original_name, stored_name = validate_and_save(file)
     receipt = Receipt(
         user_id=current_user.id,
         original_filename=original_name,
         stored_filename=stored_name,
         file_path=str(UPLOAD_DIR / stored_name),
+        category_id=validated_category_id,
     )
     db.add(receipt)
     db.commit()
@@ -84,11 +98,13 @@ def upload_receipt(
 def upload_receipts(
     files: list[UploadFile] = File(...),
     batch_id: str | None = Query(default=None, min_length=32, max_length=32),
+    category_id: int | None = Form(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="At least one file is required")
+    validated_category_id = _validate_category_id(db, current_user, category_id)
     batch = None
     if batch_id:
         batch = db.get(ReceiptBatch, batch_id)
@@ -141,6 +157,7 @@ def upload_receipts(
                 file_path=str(stored_path),
                 batch_id=batch.id,
                 batch_order=len(existing_receipts) + index,
+                category_id=validated_category_id,
             )
             for index, (original_name, stored_name, stored_path) in enumerate(saved_files)
         ]
@@ -168,23 +185,51 @@ def upload_receipts(
     return new_receipts
 
 
-@router.get("", response_model=list[ReceiptOut])
-def list_receipts(
-    category_id: int | None = Query(default=None, gt=0),
+def _backfill_extraction_summaries(db: Session, user_id: int) -> None:
+    pending = (
+        db.query(ReceiptExtraction)
+        .filter(
+            ReceiptExtraction.user_id == user_id,
+            ReceiptExtraction.fields_json != "[]",
+            ReceiptExtraction.extracted_amount.is_(None),
+            ReceiptExtraction.extracted_merchant.is_(None),
+            ReceiptExtraction.extracted_donor.is_(None),
+        )
+        .all()
+    )
+    if not pending:
+        return
+    for extraction in pending:
+        try:
+            fields = json.loads(extraction.fields_json or "[]")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(fields, list) and fields:
+            sync_extraction_summary_columns(extraction, fields)
+    db.flush()
+
+
+def filter_receipts_query(
+    db: Session,
+    user: User,
+    category_id: int | None = None,
     uncategorized: bool = False,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     month: int | None = None,
     year: int | None = None,
-    amount_min: Decimal | None = Query(default=None, ge=0),
-    amount_max: Decimal | None = Query(default=None, ge=0),
+    amount: Decimal | None = None,
+    amount_min: Decimal | None = None,
+    amount_max: Decimal | None = None,
     merchant: str | None = None,
+    donor: str | None = None,
+    receipt_number: str | None = None,
+    payment_method: str | None = None,
     product: str | None = None,
     status_filter: str | None = None,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
 ):
-    query = db.query(Receipt).filter(Receipt.user_id == current_user.id)
+    _backfill_extraction_summaries(db, user.id)
+    query = db.query(Receipt).filter(Receipt.user_id == user.id)
     if date_from is not None and date_to is not None and date_from > date_to:
         raise HTTPException(status_code=422, detail="date_from must be before date_to")
     if amount_min is not None and amount_max is not None and amount_min > amount_max:
@@ -192,6 +237,9 @@ def list_receipts(
     if category_id is not None:
         if uncategorized:
             raise HTTPException(status_code=422, detail="Choose either a category or uncategorized receipts")
+        category = db.get(Category, category_id)
+        if category is None or category.user_id != user.id:
+            raise HTTPException(status_code=404, detail="Category not found")
         query = query.filter(Receipt.category_id == category_id)
     elif uncategorized:
         query = query.filter(Receipt.category_id.is_(None))
@@ -201,69 +249,314 @@ def list_receipts(
         raise HTTPException(status_code=422, detail="month must be between 1 and 12")
     if year is not None and not 2000 <= year <= 2100:
         raise HTTPException(status_code=422, detail="year must be between 2000 and 2100")
+
+    extraction_date_filters = []
     transaction_date_filters = []
     upload_date_filters = []
     if date_from is not None:
+        extraction_date_filters.append(ReceiptExtraction.extracted_date >= date_from)
         transaction_date_filters.append(Transaction.transaction_date >= date_from)
         upload_date_filters.append(Receipt.upload_date >= date_from)
     if date_to is not None:
+        extraction_date_filters.append(ReceiptExtraction.extracted_date <= date_to)
         transaction_date_filters.append(Transaction.transaction_date <= date_to)
         upload_date_filters.append(Receipt.upload_date <= date_to)
     if month is not None:
+        extraction_date_filters.append(func.strftime("%m", ReceiptExtraction.extracted_date) == f"{month:02d}")
         transaction_date_filters.append(func.strftime("%m", Transaction.transaction_date) == f"{month:02d}")
         upload_date_filters.append(func.strftime("%m", Receipt.upload_date) == f"{month:02d}")
     if year is not None:
+        extraction_date_filters.append(func.strftime("%Y", ReceiptExtraction.extracted_date) == str(year))
         transaction_date_filters.append(func.strftime("%Y", Transaction.transaction_date) == str(year))
         upload_date_filters.append(func.strftime("%Y", Receipt.upload_date) == str(year))
-    if transaction_date_filters:
+    if extraction_date_filters:
+        matching_extraction_date = db.query(ReceiptExtraction.id).filter(
+            ReceiptExtraction.receipt_id == Receipt.id,
+            ReceiptExtraction.user_id == user.id,
+            ReceiptExtraction.extracted_date.is_not(None),
+            *extraction_date_filters,
+        ).exists()
+        has_extraction_date = db.query(ReceiptExtraction.id).filter(
+            ReceiptExtraction.receipt_id == Receipt.id,
+            ReceiptExtraction.user_id == user.id,
+            ReceiptExtraction.extracted_date.is_not(None),
+        ).exists()
         matching_transaction = db.query(Transaction.id).filter(
             Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
+            Transaction.user_id == user.id,
             *transaction_date_filters,
         ).exists()
         has_transaction = db.query(Transaction.id).filter(
             Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
+            Transaction.user_id == user.id,
         ).exists()
         query = query.filter(
-            or_(matching_transaction, and_(~has_transaction, *upload_date_filters))
+            or_(
+                matching_extraction_date,
+                and_(~has_extraction_date, matching_transaction),
+                and_(~has_extraction_date, ~has_transaction, *upload_date_filters),
+            )
         )
-    if amount_min is not None or amount_max is not None:
-        amount_query = db.query(Transaction.id).filter(
+
+    if amount is not None or amount_min is not None or amount_max is not None:
+        ext_amount_query = db.query(ReceiptExtraction.id).filter(
+            ReceiptExtraction.receipt_id == Receipt.id,
+            ReceiptExtraction.user_id == user.id,
+            ReceiptExtraction.extracted_amount.is_not(None),
+        )
+        txn_amount_query = db.query(Transaction.id).filter(
             Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
+            Transaction.user_id == user.id,
         )
+        has_ext_amount = db.query(ReceiptExtraction.id).filter(
+            ReceiptExtraction.receipt_id == Receipt.id,
+            ReceiptExtraction.user_id == user.id,
+            ReceiptExtraction.extracted_amount.is_not(None),
+        ).exists()
+        if amount is not None:
+            ext_amount_query = ext_amount_query.filter(ReceiptExtraction.extracted_amount == amount)
+            txn_amount_query = txn_amount_query.filter(Transaction.amount == amount)
         if amount_min is not None:
-            amount_query = amount_query.filter(Transaction.amount >= amount_min)
+            ext_amount_query = ext_amount_query.filter(ReceiptExtraction.extracted_amount >= amount_min)
+            txn_amount_query = txn_amount_query.filter(Transaction.amount >= amount_min)
         if amount_max is not None:
-            amount_query = amount_query.filter(Transaction.amount <= amount_max)
-        query = query.filter(amount_query.exists())
+            ext_amount_query = ext_amount_query.filter(ReceiptExtraction.extracted_amount <= amount_max)
+            txn_amount_query = txn_amount_query.filter(Transaction.amount <= amount_max)
+        query = query.filter(or_(ext_amount_query.exists(), and_(~has_ext_amount, txn_amount_query.exists())))
+
     if merchant:
         term = f"%{merchant.strip()}%"
-        transaction_match = db.query(Transaction.id).filter(
+        ext_match = db.query(ReceiptExtraction.id).filter(
+            ReceiptExtraction.receipt_id == Receipt.id,
+            ReceiptExtraction.user_id == user.id,
+            or_(
+                ReceiptExtraction.extracted_merchant.ilike(term),
+                and_(
+                    ReceiptExtraction.extracted_merchant.is_(None),
+                    ReceiptExtraction.fields_json.ilike(term),
+                ),
+            ),
+        ).exists()
+        txn_match = db.query(Transaction.id).filter(
             Transaction.receipt_id == Receipt.id,
-            Transaction.user_id == current_user.id,
+            Transaction.user_id == user.id,
             Transaction.payer_name.ilike(term),
         ).exists()
-        extraction_match = db.query(ReceiptExtraction.id).filter(
+        query = query.filter(or_(ext_match, txn_match))
+
+    if donor:
+        term = f"%{donor.strip()}%"
+        ext_match = db.query(ReceiptExtraction.id).filter(
             ReceiptExtraction.receipt_id == Receipt.id,
-            ReceiptExtraction.user_id == current_user.id,
-            ReceiptExtraction.fields_json.ilike(term),
+            ReceiptExtraction.user_id == user.id,
+            or_(
+                ReceiptExtraction.extracted_donor.ilike(term),
+                and_(
+                    ReceiptExtraction.extracted_donor.is_(None),
+                    ReceiptExtraction.fields_json.ilike(term),
+                ),
+            ),
         ).exists()
-        query = query.filter(or_(transaction_match, extraction_match))
+        txn_match = db.query(Transaction.id).filter(
+            Transaction.receipt_id == Receipt.id,
+            Transaction.user_id == user.id,
+            Transaction.payer_name.ilike(term),
+        ).exists()
+        query = query.filter(or_(ext_match, txn_match))
+
+    if receipt_number:
+        term = f"%{receipt_number.strip()}%"
+        ext_match = db.query(ReceiptExtraction.id).filter(
+            ReceiptExtraction.receipt_id == Receipt.id,
+            ReceiptExtraction.user_id == user.id,
+            or_(
+                ReceiptExtraction.extracted_receipt_number.ilike(term),
+                and_(
+                    ReceiptExtraction.extracted_receipt_number.is_(None),
+                    ReceiptExtraction.fields_json.ilike(term),
+                ),
+            ),
+        ).exists()
+        txn_match = db.query(Transaction.id).filter(
+            Transaction.receipt_id == Receipt.id,
+            Transaction.user_id == user.id,
+            or_(Transaction.transaction_id.ilike(term), Transaction.reference_number.ilike(term)),
+        ).exists()
+        query = query.filter(or_(ext_match, txn_match))
+
+    if payment_method:
+        term = f"%{payment_method.strip()}%"
+        ext_match = db.query(ReceiptExtraction.id).filter(
+            ReceiptExtraction.receipt_id == Receipt.id,
+            ReceiptExtraction.user_id == user.id,
+            or_(
+                ReceiptExtraction.extracted_payment_method.ilike(term),
+                and_(
+                    ReceiptExtraction.extracted_payment_method.is_(None),
+                    ReceiptExtraction.fields_json.ilike(term),
+                ),
+            ),
+        ).exists()
+        txn_match = db.query(Transaction.id).filter(
+            Transaction.receipt_id == Receipt.id,
+            Transaction.user_id == user.id,
+            Transaction.payment_method.ilike(term),
+        ).exists()
+        query = query.filter(or_(ext_match, txn_match))
+
     if product:
         item_match = (
             db.query(ReceiptLineItem.id)
             .join(ReceiptExtraction, ReceiptLineItem.extraction_id == ReceiptExtraction.id)
             .filter(
                 ReceiptExtraction.receipt_id == Receipt.id,
-                ReceiptExtraction.user_id == current_user.id,
+                ReceiptExtraction.user_id == user.id,
                 ReceiptLineItem.description.ilike(f"%{product.strip()}%"),
             )
             .exists()
         )
         query = query.filter(item_match)
+    return query
+
+
+@router.get("", response_model=list[ReceiptOut])
+def list_receipts(
+    category_id: int | None = Query(default=None, gt=0),
+    uncategorized: bool = False,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    amount: Decimal | None = Query(default=None, ge=0),
+    amount_min: Decimal | None = Query(default=None, ge=0),
+    amount_max: Decimal | None = Query(default=None, ge=0),
+    merchant: str | None = None,
+    donor: str | None = None,
+    receipt_number: str | None = None,
+    payment_method: str | None = None,
+    product: str | None = None,
+    status_filter: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = filter_receipts_query(
+        db=db,
+        user=current_user,
+        category_id=category_id,
+        uncategorized=uncategorized,
+        date_from=date_from,
+        date_to=date_to,
+        month=month,
+        year=year,
+        amount=amount,
+        amount_min=amount_min,
+        amount_max=amount_max,
+        merchant=merchant,
+        donor=donor,
+        receipt_number=receipt_number,
+        payment_method=payment_method,
+        product=product,
+        status_filter=status_filter,
+    )
     return query.order_by(Receipt.upload_date.desc()).all()
+
+
+@router.get("/filter-summary", response_model=ReceiptFilterSummary)
+def get_receipt_filter_summary(
+    category_id: int | None = Query(default=None, gt=0),
+    uncategorized: bool = False,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    amount: Decimal | None = Query(default=None, ge=0),
+    amount_min: Decimal | None = Query(default=None, ge=0),
+    amount_max: Decimal | None = Query(default=None, ge=0),
+    merchant: str | None = None,
+    donor: str | None = None,
+    receipt_number: str | None = None,
+    payment_method: str | None = None,
+    product: str | None = None,
+    status_filter: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    receipts = filter_receipts_query(
+        db=db,
+        user=current_user,
+        category_id=category_id,
+        uncategorized=uncategorized,
+        date_from=date_from,
+        date_to=date_to,
+        month=month,
+        year=year,
+        amount=amount,
+        amount_min=amount_min,
+        amount_max=amount_max,
+        merchant=merchant,
+        donor=donor,
+        receipt_number=receipt_number,
+        payment_method=payment_method,
+        product=product,
+        status_filter=status_filter,
+    ).all()
+    if not receipts:
+        return ReceiptFilterSummary(
+            matching_receipts=0,
+            total_amount=Decimal("0.00"),
+            highest_amount=None,
+            lowest_amount=None,
+            unique_donors=0,
+        )
+
+    receipt_ids = [r.id for r in receipts]
+    extractions = (
+        db.query(ReceiptExtraction)
+        .filter(
+            ReceiptExtraction.user_id == current_user.id,
+            ReceiptExtraction.receipt_id.in_(receipt_ids),
+        )
+        .all()
+    )
+    extraction_by_receipt = {e.receipt_id: e for e in extractions}
+
+    transactions = (
+        db.query(Transaction)
+        .filter(
+            Transaction.user_id == current_user.id,
+            Transaction.receipt_id.in_(receipt_ids),
+        )
+        .order_by(Transaction.id)
+        .all()
+    )
+    transaction_by_receipt: dict[int, Transaction] = {}
+    for txn in transactions:
+        if txn.receipt_id is not None and txn.receipt_id not in transaction_by_receipt:
+            transaction_by_receipt[txn.receipt_id] = txn
+
+    amounts: list[Decimal] = []
+    donors: set[str] = set()
+    for receipt in receipts:
+        ext = extraction_by_receipt.get(receipt.id)
+        txn = transaction_by_receipt.get(receipt.id)
+        amt = ext.extracted_amount if ext and ext.extracted_amount is not None else (txn.amount if txn else None)
+        if amt is not None:
+            amounts.append(Decimal(amt))
+        donor_name = (
+            (ext.extracted_donor if ext and ext.extracted_donor else None)
+            or (txn.payer_name if txn and txn.payer_name else None)
+        )
+        if donor_name and donor_name.strip():
+            donors.add(" ".join(donor_name.casefold().split()))
+
+    total_amount = sum(amounts, Decimal("0.00"))
+    return ReceiptFilterSummary(
+        matching_receipts=len(receipts),
+        total_amount=total_amount,
+        highest_amount=max(amounts) if amounts else None,
+        lowest_amount=min(amounts) if amounts else None,
+        unique_donors=len(donors),
+    )
 
 
 @router.get("/batches", response_model=list[ReceiptBatchSummary])

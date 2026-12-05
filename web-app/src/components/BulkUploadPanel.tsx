@@ -104,6 +104,7 @@ function BulkUploadPanel({
   const [batchHistory, setBatchHistory] = useState<ReceiptBatchSummary[]>([])
   const [templates, setTemplates] = useState<ExtractionTemplate[]>([])
   const [templateId, setTemplateId] = useState('')
+  const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null)
   const [activeBatchId, setActiveBatchId] = useState<string | null>(null)
   const [stage, setStage] = useState<number>(-1)
   const [processing, setProcessing] = useState(false)
@@ -285,6 +286,7 @@ function BulkUploadPanel({
               ? { ...row, progress: Math.max(row.progress, 8 + percentage) }
               : row))
           },
+          selectedCategoryId,
         )
         if (uploaded.length !== itemsNeedingUpload.length || !uploaded[0]?.batch_id) {
           throw new Error('The server did not return a complete receipt batch.')
@@ -301,7 +303,12 @@ function BulkUploadPanel({
           const itemIndex = itemsNeedingUpload.findIndex(item => item.id === row.id)
           const receipt = itemIndex >= 0 ? uploaded[itemIndex] : undefined
           return receipt
-            ? { ...row, receiptId: receipt.id, progress: Math.max(row.progress, 40) }
+            ? {
+              ...row,
+              receiptId: receipt.id,
+              categoryId: receipt.category_id ?? selectedCategoryId,
+              progress: Math.max(row.progress, 40),
+            }
             : row
         }))
         setActiveBatchId(batchId)
@@ -312,7 +319,10 @@ function BulkUploadPanel({
 
       if (!batchId) throw new Error('Select at least one receipt before processing.')
       setStage(2)
-      const batchResult = await scanReceiptBatch(batchId, templateId ? Number(templateId) : undefined)
+      const batchResult = await scanReceiptBatch(
+        batchId,
+        selectedCategoryId !== null ? undefined : (templateId ? Number(templateId) : undefined),
+      )
       extractionCompleted = true
       setQueue(current => current.map(row => {
         const result = row.receiptId === null
@@ -575,14 +585,48 @@ function BulkUploadPanel({
           </select>
         </label>
         <label className="engine-choice">
+          Receipt category
+          <select
+            aria-label="Receipt category before upload"
+            value={selectedCategoryId ?? ''}
+            disabled={processing}
+            onChange={event => setSelectedCategoryId(event.target.value ? Number(event.target.value) : null)}
+          >
+            <option value="">Uncategorized (default template)</option>
+            {categories.map(category => (
+              <option key={category.id} value={category.id}>{category.name}</option>
+            ))}
+          </select>
+        </label>
+        <label className="engine-choice">
           Extraction template
-          <select value={templateId} onChange={event => setTemplateId(event.target.value)}>
+          <select
+            value={templateId}
+            disabled={processing || selectedCategoryId !== null}
+            onChange={event => setTemplateId(event.target.value)}
+          >
             {templates.map(template => (
               <option key={template.id} value={template.id}>{template.name}</option>
             ))}
           </select>
         </label>
       </div>
+      {selectedCategoryId !== null && (() => {
+        const selectedCategory = categories.find(c => c.id === selectedCategoryId)
+        if (!selectedCategory) return null
+        return (
+          <div className="category-upload-preview">
+            <strong>{selectedCategory.name} fields ({selectedCategory.fields.length}):</strong>{' '}
+            <span>
+              {selectedCategory.fields.length > 0
+                ? selectedCategory.fields
+                  .map(f => `${f.label}${f.required ? ' *' : ''}`)
+                  .join(' · ')
+                : 'No custom fields configured yet (manage in Categories).'}
+            </span>
+          </div>
+        )
+      })()}
       <p className="notice">
         Camera access depends on your mobile browser and device permissions. If capture is unavailable or denied, use Browse files.
       </p>

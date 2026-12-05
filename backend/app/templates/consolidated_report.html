@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{{ report_title }}</title>
+  <style>
+    {% if noto_sans_uri %}
+    @font-face {
+      font-family: 'Noto Sans';
+      src: url('{{ noto_sans_uri }}') format('truetype');
+      font-weight: 100 900;
+      font-style: normal;
+    }
+    {% endif %}
+    {% if noto_kannada_uri %}
+    @font-face {
+      font-family: 'Noto Sans Kannada';
+      src: url('{{ noto_kannada_uri }}') format('truetype');
+      font-weight: 100 900;
+      font-style: normal;
+    }
+    {% endif %}
+
+    @page {
+      size: A4;
+      margin: 14mm 12mm 16mm 12mm;
+      @bottom-right {
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: 'Noto Sans', 'Noto Sans Kannada', 'Nirmala UI', sans-serif;
+        font-size: 8pt;
+        color: #68758a;
+      }
+      @bottom-left {
+        content: "Smart Receipt Analysis System";
+        font-family: 'Noto Sans', 'Noto Sans Kannada', 'Nirmala UI', sans-serif;
+        font-size: 8pt;
+        color: #68758a;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: 'Noto Sans', 'Noto Sans Kannada', 'Nirmala UI', sans-serif;
+      font-size: 9pt;
+      line-height: 1.4;
+      color: #1f2937;
+      margin: 0;
+    }
+
+    h1 {
+      font-size: 16pt;
+      margin: 0 0 4pt 0;
+      color: #111827;
+    }
+
+    .meta {
+      font-size: 8.5pt;
+      color: #4b5563;
+      margin-bottom: 10pt;
+    }
+
+    .notices {
+      background: #fffbeb;
+      border: 1px solid #f59e0b;
+      border-radius: 4pt;
+      padding: 6pt 9pt;
+      margin-bottom: 10pt;
+      font-size: 8.5pt;
+    }
+
+    .notices ul {
+      margin: 3pt 0 0 14pt;
+      padding: 0;
+    }
+
+    .entity-group {
+      margin-top: 4pt;
+    }
+
+    .entity-group + .entity-group {
+      page-break-before: always;
+    }
+
+    .group-header {
+      border-bottom: 1.5pt solid #2859e8;
+      padding-bottom: 6pt;
+      margin-bottom: 8pt;
+      break-inside: avoid;
+    }
+
+    .group-header h2 {
+      font-size: 13pt;
+      margin: 0 0 3pt 0;
+      color: #1e3a8a;
+      text-transform: uppercase;
+    }
+
+    .group-header p {
+      margin: 1.5pt 0;
+      font-size: 9pt;
+      color: #374151;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      margin-bottom: 8pt;
+    }
+
+    thead {
+      display: table-header-group;
+    }
+
+    tr {
+      break-inside: avoid;
+    }
+
+    th {
+      background: #2859e8;
+      color: #ffffff;
+      font-weight: 600;
+      text-align: left;
+      padding: 5pt 5pt;
+      border: 0.5pt solid #d8deea;
+      font-size: 8.5pt;
+      word-wrap: break-word;
+    }
+
+    td {
+      padding: 4.5pt 5pt;
+      border: 0.5pt solid #d8deea;
+      vertical-align: top;
+      font-size: 8.5pt;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    tbody tr:nth-child(even) {
+      background: #f9fafb;
+    }
+
+    .num {
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .group-footer {
+      background: #f3f6ff;
+      border: 0.75pt solid #c7d2fe;
+      border-radius: 4pt;
+      padding: 6pt 9pt;
+      margin-top: 4pt;
+      font-size: 9.5pt;
+      font-weight: 600;
+      break-inside: avoid;
+    }
+
+    .group-footer p {
+      margin: 2pt 0;
+    }
+
+    .overall-summary {
+      margin-top: 12pt;
+      padding: 8pt 10pt;
+      background: #eef2ff;
+      border: 1pt solid #6366f1;
+      border-radius: 4pt;
+      font-size: 9.5pt;
+      font-weight: 600;
+      break-inside: avoid;
+    }
+
+    .raw-ocr {
+      margin-top: 8pt;
+      padding: 6pt;
+      background: #f8fafc;
+      border: 0.5pt solid #cbd5e1;
+      font-size: 8pt;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .appendix-cover {
+      page-break-before: always;
+    }
+  </style>
+</head>
+<body>
+  <h1>{{ report_title }}</h1>
+  <div class="meta">
+    Generated: {{ generated_at }} · Selected receipts: {{ total_receipts }}
+  </div>
+
+  {% if warnings %}
+  <div class="notices">
+    <strong>File &amp; Processing Notices:</strong>
+    <ul>
+      {% for note in warnings %}
+      <li>{{ note }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  {% for group in groups %}
+  <section class="entity-group">
+    <div class="group-header">
+      <h2>{{ group.name }}</h2>
+      {% if group.address %}
+      <p><strong>Address:</strong> {{ group.address }}</p>
+      {% endif %}
+      <p><strong>Category:</strong> {{ group.category_label }}</p>
+      <p><strong>Date Range:</strong> {{ group.date_range }}</p>
+    </div>
+
+    {% if group.kind == 'temple' %}
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 7%;">Sl. No.</th>
+          <th style="width: 13%;">Receipt No.</th>
+          <th style="width: 12%;">Date</th>
+          <th style="width: 23%;">Donor Name</th>
+          <th style="width: 30%;">Amount in Words</th>
+          <th class="num" style="width: 15%;">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in group.rows %}
+        <tr>
+          <td>{{ row.sl_no }}</td>
+          <td>{{ row.receipt_no }}</td>
+          <td>{{ row.date }}</td>
+          <td>{{ row.donor }}</td>
+          <td>{{ row.amount_words }}</td>
+          <td class="num">{{ row.amount_text }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="group-footer">
+      <p>Total number of receipts: {{ group.receipt_count }}</p>
+      <p>Total donation amount: {{ group.total_text }}</p>
+      {% if group.payment_summary %}
+      <p style="font-weight: normal; font-size: 8.5pt;">Payment methods: {{ group.payment_summary }}</p>
+      {% endif %}
+    </div>
+
+    {% elif group.kind == 'vegetable' %}
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 7%;">Sl. No.</th>
+          <th style="width: 12%;">Receipt No.</th>
+          <th style="width: 12%;">Date</th>
+          <th style="width: 31%;">Item / Product</th>
+          <th style="width: 11%;">Quantity</th>
+          <th class="num" style="width: 13%;">Unit Price</th>
+          <th class="num" style="width: 14%;">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in group.rows %}
+        <tr>
+          <td>{{ row.sl_no }}</td>
+          <td>{{ row.receipt_no }}</td>
+          <td>{{ row.date }}</td>
+          <td>{{ row.item }}</td>
+          <td>{{ row.quantity }}</td>
+          <td class="num">{{ row.unit_price }}</td>
+          <td class="num">{{ row.amount_text }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="group-footer">
+      <p>Total number of receipts: {{ group.receipt_count }}</p>
+      <p>Total amount: {{ group.total_text }}</p>
+    </div>
+
+    {% else %}
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 7%;">Sl. No.</th>
+          <th style="width: 13%;">Receipt No.</th>
+          <th style="width: 12%;">Date</th>
+          <th style="width: 38%;">Details / Items</th>
+          <th style="width: 15%;">Payment Method</th>
+          <th class="num" style="width: 15%;">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in group.rows %}
+        <tr>
+          <td>{{ row.sl_no }}</td>
+          <td>{{ row.receipt_no }}</td>
+          <td>{{ row.date }}</td>
+          <td>{{ row.details }}</td>
+          <td>{{ row.payment_method }}</td>
+          <td class="num">{{ row.amount_text }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="group-footer">
+      <p>Total number of receipts: {{ group.receipt_count }}</p>
+      <p>Total amount: {{ group.total_text }}</p>
+    </div>
+    {% endif %}
+
+    {% if include_raw_text and group.raw_texts %}
+      {% for item in group.raw_texts %}
+      <div class="raw-ocr"><strong>Raw OCR ({{ item.filename }}):</strong>
+{{ item.text }}</div>
+      {% endfor %}
+    {% endif %}
+  </section>
+  {% endfor %}
+
+  {% if groups|length > 1 %}
+  <div class="overall-summary">
+    Overall Summary: {{ total_receipts }} receipt(s) across {{ groups|length }} group(s) · Combined Total: {{ overall_total_text }}
+  </div>
+  {% endif %}
+
+  {% if has_appendix %}
+  <section class="appendix-cover">
+    <h1>Appendix: Original Receipt Documents</h1>
+    <p class="meta">Original uploaded images and PDFs are appended below in selection order.</p>
+  </section>
+  {% endif %}
+</body>
+</html>

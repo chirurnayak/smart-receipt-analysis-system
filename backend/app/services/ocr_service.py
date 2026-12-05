@@ -163,28 +163,24 @@ def is_usable_ocr_text(text: str) -> bool:
     return any(character.isalnum() for character in text)
 
 
-def _poppler_path() -> str | None:
-    configured = os.getenv("POPPLER_PATH")
-    if not configured:
-        return None
-    path = Path(configured)
-    if path.is_file():
-        return str(path.parent)
-    return str(path)
-
-
-def _pdf_page_count(path: Path, poppler_path: str | None) -> int:
+def _open_pdf_document(path: Path):
     try:
-        from pdf2image import pdfinfo_from_path
+        import pymupdf as fitz
+    except ImportError as exc:
+        raise OCRProcessingError("PDF OCR is unavailable because PyMuPDF is not installed") from exc
 
-        pages = int(pdfinfo_from_path(str(path), poppler_path=poppler_path).get("Pages", 0))
+    try:
+        doc = fitz.open(str(path))
     except Exception as exc:
-        raise OCRProcessingError(
-            "Unable to inspect the PDF. Check that Poppler (pdfinfo) is installed and available."
-        ) from exc
-    if pages < 1:
+        raise OCRProcessingError(f"Unable to open PDF file: {exc}") from exc
+
+    if getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False):
+        doc.close()
+        raise OCRProcessingError("Password-protected or encrypted PDF files are not supported")
+    if doc.page_count < 1:
+        doc.close()
         raise OCRProcessingError("The PDF contains no readable pages")
-    return pages
+    return fitz, doc
 
 
 def _document_pages(
@@ -200,39 +196,35 @@ def _document_pages(
             rendered_page_numbers.append(1)
         return iter([_read_image(path)]), False, 1
 
-    try:
-        from pdf2image import convert_from_path
-    except ImportError as exc:
-        raise OCRProcessingError("PDF OCR is unavailable because pdf2image is not installed") from exc
-
-    poppler_path = _poppler_path()
-    page_count = _pdf_page_count(path, poppler_path)
+    fitz, doc = _open_pdf_document(path)
+    page_count = doc.page_count
+    zoom = 200.0 / 72.0
+    matrix = fitz.Matrix(zoom, zoom)
 
     def render_pages() -> Iterator[np.ndarray]:
-        for page_number in range(1, page_count + 1):
-            try:
-                rendered = convert_from_path(
-                    str(path),
-                    dpi=200,
-                    first_page=page_number,
-                    last_page=page_number,
-                    poppler_path=poppler_path,
-                )
-            except Exception as exc:
-                message = f"Unable to render PDF page {page_number}: {exc}"
-                if on_page_error is None:
-                    raise OCRProcessingError(message) from exc
-                on_page_error(page_number, message)
-                continue
-            if not rendered:
-                message = f"Poppler returned no image for PDF page {page_number}"
-                if on_page_error is None:
-                    raise OCRProcessingError(message)
-                on_page_error(page_number, message)
-                continue
-            if rendered_page_numbers is not None:
-                rendered_page_numbers.append(page_number)
-            yield np.asarray(rendered[0].convert("RGB"))
+        try:
+            for page_index in range(page_count):
+                page_number = page_index + 1
+                try:
+                    page = doc.load_page(page_index)
+                    pix = page.get_pixmap(matrix=matrix, colorspace=fitz.csRGB, alpha=False)
+                    if pix.width <= 0 or pix.height <= 0 or not pix.samples:
+                        raise ValueError("empty pixmap")
+                    image = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                        pix.height, pix.width, pix.n
+                    ).copy()
+                    pix = None
+                except Exception as exc:
+                    message = f"Unable to render PDF page {page_number}: {exc}"
+                    if on_page_error is None:
+                        raise OCRProcessingError(message) from exc
+                    on_page_error(page_number, message)
+                    continue
+                if rendered_page_numbers is not None:
+                    rendered_page_numbers.append(page_number)
+                yield image
+        finally:
+            doc.close()
 
     return render_pages(), True, page_count
 

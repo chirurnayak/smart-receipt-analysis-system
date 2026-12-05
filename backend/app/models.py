@@ -34,6 +34,7 @@ class Category(Base):
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     description: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     color: Mapped[str] = mapped_column(String(7), default="#2859e8", nullable=False)
+    fields_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     user = relationship("User", back_populates="categories")
@@ -138,6 +139,12 @@ class ReceiptExtraction(Base):
     status: Mapped[str] = mapped_column(String(40), default="needs_review", nullable=False)
     fields_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     warnings_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    extracted_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True, index=True)
+    extracted_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    extracted_merchant: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    extracted_donor: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    extracted_receipt_number: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    extracted_payment_method: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )

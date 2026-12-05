@@ -1,11 +1,24 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
 from ..database import get_db
 from ..models import Category, Receipt, User
-from ..schemas import CategoryCreate, CategoryOut, CategoryUpdate
+from ..schemas import (
+    CategoryCreate,
+    CategoryFieldDefinition,
+    CategoryFieldsUpdate,
+    CategoryOut,
+    CategoryUpdate,
+)
+from ..services.category_fields import (
+    default_fields_for_category,
+    normalize_category_fields,
+    parse_category_fields_json,
+)
 
 
 router = APIRouter(prefix="/categories", tags=["categories"])
@@ -29,17 +42,41 @@ def _ensure_unique_name(db: Session, user_id: int, name: str, exclude_id: int | 
         raise HTTPException(status_code=409, detail="A category with this name already exists")
 
 
+def _category_out(category: Category) -> CategoryOut:
+    fields = parse_category_fields_json(getattr(category, "fields_json", None))
+    if not fields and getattr(category, "fields_json", "[]") == "[]":
+        fields = default_fields_for_category(category.name)
+    return CategoryOut(
+        id=category.id,
+        name=category.name,
+        description=category.description,
+        color=category.color,
+        fields=[CategoryFieldDefinition(**field) for field in fields],
+        created_at=category.created_at,
+    )
+
+
+@router.get("/presets", response_model=list[CategoryFieldDefinition])
+def get_category_field_preset(
+    name: str = Query(default="general", min_length=1, max_length=80),
+    current_user: User = Depends(get_current_user),
+):
+    del current_user
+    return [CategoryFieldDefinition(**field) for field in default_fields_for_category(name)]
+
+
 @router.get("", response_model=list[CategoryOut])
 def list_categories(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return (
+    categories = (
         db.query(Category)
         .filter(Category.user_id == current_user.id)
         .order_by(Category.name)
         .all()
     )
+    return [_category_out(category) for category in categories]
 
 
 @router.post("", response_model=CategoryOut, status_code=status.HTTP_201_CREATED)
@@ -52,16 +89,22 @@ def create_category(
     if not name:
         raise HTTPException(status_code=422, detail="Category name cannot be empty")
     _ensure_unique_name(db, current_user.id, name)
+    fields = (
+        normalize_category_fields([field.model_dump() for field in payload.fields])
+        if payload.fields is not None
+        else default_fields_for_category(name)
+    )
     category = Category(
         user_id=current_user.id,
         name=name,
         description=payload.description.strip(),
         color=payload.color,
+        fields_json=json.dumps(fields, ensure_ascii=False),
     )
     db.add(category)
     db.commit()
     db.refresh(category)
-    return category
+    return _category_out(category)
 
 
 @router.patch("/{category_id}", response_model=CategoryOut)
@@ -81,11 +124,32 @@ def update_category(
         changes["name"] = name
     if "description" in changes:
         changes["description"] = changes["description"].strip()
+    if "fields" in changes:
+        raw_fields = changes.pop("fields")
+        category.fields_json = json.dumps(
+            normalize_category_fields(raw_fields or []),
+            ensure_ascii=False,
+        )
     for field, value in changes.items():
         setattr(category, field, value)
     db.commit()
     db.refresh(category)
-    return category
+    return _category_out(category)
+
+
+@router.put("/{category_id}/fields", response_model=CategoryOut)
+def update_category_fields(
+    category_id: int,
+    payload: CategoryFieldsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    category = _owned_category(db, category_id, current_user)
+    normalized = normalize_category_fields([field.model_dump() for field in payload.fields])
+    category.fields_json = json.dumps(normalized, ensure_ascii=False)
+    db.commit()
+    db.refresh(category)
+    return _category_out(category)
 
 
 @router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)

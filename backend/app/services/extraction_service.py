@@ -41,6 +41,18 @@ FIELD_ALIASES = {
         r"\u0ca6\u0cbf\u0ca8\u0cbe\u0c82\u0c95"
     ),
     "merchant_name": r"merchant(?:\s*name)?|shop(?:\s*name)?|store(?:\s*name)?|seller|vendor",
+    "temple_name": r"temple(?:\s*name)?|devalaya|sansthan|trust(?:\s*name)?",
+    "temple_address": r"temple\s*address|address|place|location",
+    "organization_name": r"organization(?:\s*name)?|trust(?:\s*name)?|foundation",
+    "receipt_number": r"receipt\s*(?:no\.?|number|#)|rcpt\s*(?:no\.?|#)|sl\.?\s*no\.?",
+    "receipt_date": r"receipt\s*date|donation\s*date|date|dt\.?|\u0ca6\u0cbf\u0ca8\u0cbe\u0c82\u0c95",
+    "donor_name": r"donor(?:\s*name)?|devotee(?:\s*name)?|received\s*from|payer(?:\s*name)?",
+    "amount_in_words": r"amount\s*in\s*words|in\s*words|sum\s*of\s*rupees|rupees",
+    "amount_in_digits": r"amount\s*in\s*digits|donation\s*amount|total\s*amount|amount|total|rs\.?|inr",
+    "secretary_name": r"secretary(?:\s*name)?|authorized\s*signatory|treasurer|priest|archaka",
+    "additional_notes": r"additional\s*notes|notes|remarks|seva|purpose|gotra|nakshatra",
+    "subtotal": r"sub\s*total|subtotal",
+    "discount": r"discount|disc\.?",
     "tax_gst": r"gst|tax|\u0ca4\u0cc6\u0cb0\u0cbf\u0c97\u0cc6",
     "payment_method": r"payment\s*method|paid\s*via|mode\s*of\s*payment|payment\s*type",
     "transaction_id": r"transaction\s*(?:id|no\.?|number)|txn\s*(?:id|no\.?|number)",
@@ -185,27 +197,34 @@ def _field_value(text: str, definition: dict[str, Any]) -> dict[str, Any]:
     label = definition["label"]
     aliases = FIELD_ALIASES.get(key)
     label_alias = re.escape(label)
-    aliases = rf"(?:{aliases}|{label_alias})" if aliases else label_alias
+    extra_aliases = [re.escape(str(s).strip()) for s in definition.get("synonyms", []) if str(s).strip()]
+    alias_parts = [part for part in (aliases, label_alias, *extra_aliases) if part]
+    aliases = rf"(?:{'|'.join(alias_parts)})"
     values = _unique_labeled_values(text, aliases)
 
-    if key == "total_amount":
+    if key in {"total_amount", "amount_in_digits"}:
         priority_aliases = (
+            r"amount\s*in\s*digits",
+            r"donation\s*amount",
             r"grand\s*total",
             r"total\s*(?:amount|payable|due)",
             r"net\s*amount",
             r"amount\s*paid",
             r"amount",
             r"total",
+            r"\u0c92\u0c9f\u0ccd(?:\u0c9f|\u0cac)\u0cc1",
             label_alias,
         )
         for priority in priority_aliases:
             candidates = _unique_labeled_values(text, priority)
             if not candidates:
                 continue
-            parsed = [_amount_from_label(candidate) for candidate in candidates]
-            if len(parsed) == 1 and parsed[0] is not None:
+            parsed = [p for p in (_amount_from_label(candidate) for candidate in candidates) if p is not None]
+            if len(parsed) == 1:
                 return {"key": key, "label": label, "section": infer_section(key, label), "value": parsed[0], "confidence": "high"}
-            return {"key": key, "label": label, "section": infer_section(key, label), "value": None, "confidence": "review"}
+            if parsed:
+                return {"key": key, "label": label, "section": infer_section(key, label), "value": None, "confidence": "review"}
+        return {"key": key, "label": label, "section": infer_section(key, label), "value": None, "confidence": "not_found"}
 
     if key == "tax_gst":
         if len(values) == 1 and values[0]:
@@ -214,7 +233,7 @@ def _field_value(text: str, definition: dict[str, Any]) -> dict[str, Any]:
         if values:
             return {"key": key, "label": label, "section": infer_section(key, label), "value": None, "confidence": "review"}
 
-    if key == "date":
+    if key in {"date", "receipt_date"}:
         parsed_dates = [_normalize_date(value) for value in values]
         if len(parsed_dates) == 1 and parsed_dates[0] is not None:
             return {"key": key, "label": label, "section": infer_section(key, label), "value": parsed_dates[0], "confidence": "high"}
@@ -472,13 +491,19 @@ def legacy_field_map(fields: list[dict[str, Any]]) -> dict[str, dict[str, str | 
         )
         return {"value": value, "confidence": confidence}
 
+    def first_populated(*keys: str) -> dict[str, str | None]:
+        for k in keys:
+            if by_key.get(k, {}).get("value"):
+                return convert(k)
+        return convert(keys[0])
+
     return {
-        "payer_name": convert("payer_name") if by_key.get("payer_name", {}).get("value") else convert("merchant_name"),
-        "transaction_id": convert("transaction_id"),
-        "transaction_date": convert("date"),
-        "amount": convert("total_amount"),
+        "payer_name": first_populated("donor_name", "payer_name", "temple_name", "organization_name", "merchant_name"),
+        "transaction_id": first_populated("transaction_id", "receipt_number"),
+        "transaction_date": first_populated("receipt_date", "date", "transaction_date"),
+        "amount": first_populated("amount_in_digits", "total_amount", "amount"),
         "payment_method": convert("payment_method"),
-        "reference_number": convert("reference_number"),
+        "reference_number": first_populated("reference_number", "receipt_number"),
     }
 
 

@@ -948,14 +948,38 @@ def test_pdf_ocr_processes_every_page(tmp_path, monkeypatch):
     pdf_path = tmp_path / "multipage.pdf"
     pdf_path.write_bytes(b"mock-pdf")
 
-    def render_page(_path, first_page, **_kwargs):
-        return [Image.new("RGB", (20, 20), color=(first_page, first_page, first_page))]
+    class _FakePix:
+        def __init__(self, page_num: int):
+            arr = np.full((20, 20, 3), page_num, dtype=np.uint8)
+            self.width = 20
+            self.height = 20
+            self.n = 3
+            self.samples = arr.tobytes()
 
-    pdf2image = SimpleNamespace(
-        pdfinfo_from_path=lambda *_args, **_kwargs: {"Pages": 2},
-        convert_from_path=render_page,
+    class _FakePage:
+        def __init__(self, page_num: int):
+            self.page_num = page_num
+
+        def get_pixmap(self, **_kwargs):
+            return _FakePix(self.page_num)
+
+    class _FakeDoc:
+        page_count = 2
+        needs_pass = False
+        is_encrypted = False
+
+        def load_page(self, index: int):
+            return _FakePage(index + 1)
+
+        def close(self):
+            pass
+
+    fake_pymupdf = SimpleNamespace(
+        open=lambda *_args, **_kwargs: _FakeDoc(),
+        Matrix=lambda *_args: None,
+        csRGB="rgb",
     )
-    monkeypatch.setitem(__import__("sys").modules, "pdf2image", pdf2image)
+    monkeypatch.setitem(__import__("sys").modules, "pymupdf", fake_pymupdf)
     monkeypatch.setattr(
         ocr_service,
         "_run_page",
@@ -991,14 +1015,14 @@ def test_handwritten_english_gemini_fallback_uses_trocr_after_printed_engines(tm
     assert any("TrOCR" in warning for warning in result.warnings)
 
 
-def test_real_multipage_pdf_converts_with_configured_poppler(tmp_path):
+def test_real_multipage_pdf_converts_with_pymupdf(tmp_path):
     from reportlab.pdfgen import canvas
 
     pdf_path = tmp_path / "real-multipage.pdf"
     pdf = canvas.Canvas(str(pdf_path), pagesize=(300, 240))
-    pdf.drawString(40, 180, "Poppler conversion page one")
+    pdf.drawString(40, 180, "PyMuPDF conversion page one")
     pdf.showPage()
-    pdf.drawString(40, 180, "Poppler conversion page two")
+    pdf.drawString(40, 180, "PyMuPDF conversion page two")
     pdf.showPage()
     pdf.save()
 
@@ -1010,6 +1034,11 @@ def test_real_multipage_pdf_converts_with_configured_poppler(tmp_path):
     assert len(rendered_pages) == 2
     assert all(page.ndim == 3 and page.shape[2] == 3 for page in rendered_pages)
     assert all(np.any(page < 255) for page in rendered_pages)
+
+    corrupted = tmp_path / "corrupted.pdf"
+    corrupted.write_bytes(b"not a real pdf")
+    with pytest.raises(ocr_service.OCRProcessingError):
+        ocr_service._document_pages(corrupted)
 
 
 def test_template_review_corrections_pdf_and_user_isolation(client, auth_headers, monkeypatch):
