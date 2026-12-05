@@ -193,6 +193,7 @@
   <h1>{{ report_title }}</h1>
   <div class="meta">
     Generated: {{ generated_at }} · Selected receipts: {{ total_receipts }}
+    {% if batch_id %} · Batch ID: {{ batch_id }}{% endif %}
   </div>
 
   {% if warnings %}
@@ -322,7 +323,7 @@
   </section>
   {% endfor %}
 
-  {% if groups|length > 1 %}
+  {% if groups %}
   <div class="overall-summary">
     Overall Summary: {{ total_receipts }} receipt(s) across {{ groups|length }} group(s) · Combined Total: {{ overall_total_text }}
   </div>

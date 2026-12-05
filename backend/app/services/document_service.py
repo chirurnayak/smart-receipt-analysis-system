@@ -1,7 +1,9 @@
 from io import BytesIO
+import os
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+import pytesseract
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
 from reportlab.lib.pagesizes import A4, landscape
@@ -9,11 +11,51 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 
+def _configure_tesseract_for_osd() -> None:
+    configured = os.getenv("TESSERACT_CMD")
+    if configured:
+        pytesseract.pytesseract.tesseract_cmd = configured
+        return
+    standard_location = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+    if standard_location.is_file():
+        pytesseract.pytesseract.tesseract_cmd = str(standard_location)
+
+
+def upright_pil_image(path: Path) -> Image.Image:
+    """Open an image, apply EXIF orientation, and auto-rotate sideways text upright via OSD."""
+    with Image.open(path) as opened:
+        image = ImageOps.exif_transpose(opened).convert("RGB")
+        image.load()
+
+    if min(image.size) >= 120:
+        try:
+            _configure_tesseract_for_osd()
+            probe = image
+            longest = max(probe.size)
+            if longest > 1400:
+                scale = 1400.0 / longest
+                probe = probe.resize(
+                    (max(1, int(probe.width * scale)), max(1, int(probe.height * scale))),
+                    Image.Resampling.BILINEAR,
+                )
+            osd = pytesseract.image_to_osd(probe, output_type=pytesseract.Output.DICT)
+            rotate_cw = int(osd.get("rotate", 0) or 0)
+            conf = float(osd.get("orientation_conf", 0) or 0)
+            if conf >= 1.0:
+                if rotate_cw == 90:
+                    image = image.transpose(Image.Transpose.ROTATE_270)
+                elif rotate_cw == 180:
+                    image = image.transpose(Image.Transpose.ROTATE_180)
+                elif rotate_cw == 270:
+                    image = image.transpose(Image.Transpose.ROTATE_90)
+        except Exception:
+            pass
+    return image
+
+
 def _image_pdf(path: Path) -> BytesIO:
     try:
-        with Image.open(path) as opened:
-            image = ImageOps.exif_transpose(opened).convert("RGB")
-            image.load()
+        image = upright_pil_image(path)
     except (OSError, UnidentifiedImageError) as exc:
         raise ValueError(f"Unable to read image file {path.name}") from exc
 

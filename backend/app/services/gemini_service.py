@@ -1,3 +1,4 @@
+from io import BytesIO
 import json
 import re
 from pathlib import Path
@@ -5,6 +6,8 @@ from typing import Any, Literal
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, ValidationError
+
+from .document_service import upright_pil_image
 
 
 MODEL_ID = "gemini-3-flash-preview"
@@ -167,9 +170,10 @@ def _prompt(
         "   - `financial_summary`\n"
         "   - `additional_information`\n"
         "   - `other_extracted_information`\n"
-        "4. Never invent missing information. When a template field is absent, set `value` to empty string \"\" and `confidence` to `not_found`. When text is blurry or uncertain, transcribe your best reading and set `confidence` to `review`.\n"
-        "5. Keep original amounts/numbers as printed; do not calculate quantities, line totals, tax, or totals.\n"
-        "6. Return each visible product or service row in `items` with `description`, `category`, `quantity`, `unit_price`, `total`, and `confidence`. Use empty string \"\" for missing item properties.\n\n"
+        "4. Never invent missing information. When a template field is absent or a printed blank line (such as an empty date line `ದಿನಾಂಕ............`) has no handwritten entry, set `value` to empty string \"\" and `confidence` to `not_found`. Never substitute today's date or any unrelated date. When text is blurry or uncertain, transcribe your best reading and set `confidence` to `review`.\n"
+        "5. Keep original amounts/numbers as printed or handwritten; check rectangular amount boxes (e.g. `ರೂ. 150/-`, `Rs. 1000/-`) carefully for handwritten amounts and map them to `amount_in_digits` or `total_amount`. Do not calculate quantities, line totals, tax, or totals.\n"
+        "6. Preserve exact Unicode Kannada characters, vowel signs (matras), and conjuncts (ottaksharas) in temple names, addresses, donor names, and amount-in-words.\n"
+        "7. Return each visible product or service row in `items` with `description`, `category`, `quantity`, `unit_price`, `total`, and `confidence`. Use empty string \"\" for missing item properties.\n\n"
         f"Document type: {document_type}\n"
         f"Template fields: {json.dumps(selected_fields, ensure_ascii=False)}"
     )
@@ -248,6 +252,16 @@ def _generate_content(path: Path, prompt: str, api_key: str) -> str:
 
     mime_type = _mime_type(path)
     document_bytes = path.read_bytes()
+    if mime_type != "application/pdf":
+        try:
+            upright = upright_pil_image(path)
+            buf = BytesIO()
+            fmt = "PNG" if mime_type == "image/png" else "JPEG"
+            upright.save(buf, format=fmt)
+            document_bytes = buf.getvalue()
+            mime_type = "image/png" if fmt == "PNG" else "image/jpeg"
+        except Exception:
+            pass
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(timeout=90_000),

@@ -178,6 +178,164 @@ def test_consolidated_category_pdf_temple_vegetable_mixed_and_multipage(
     assert excel_resp.status_code == 200
 
 
+def test_bulk_batch_pdf_groups_five_receipts_for_one_temple(
+    client, auth_headers, monkeypatch
+):
+    from app.routes import ocr as ocr_route
+
+    temple_cat = client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "Temple Batch"},
+    ).json()
+    donors = [
+        ("Asha Rao", 100, "One Hundred Only"),
+        ("Bharat Kumar", 200, "Two Hundred Only"),
+        ("Chitra Devi", 300, "Three Hundred Only"),
+        ("Deepak Hegde", 400, "Four Hundred Only"),
+        ("Esha Nair", 500, "Five Hundred Only"),
+    ]
+    raw_texts = [
+        (
+            "Temple Name: Sri Verification Temple\n"
+            "Address: Mysuru, Karnataka\n"
+            f"Receipt No: {501 + index}\n"
+            f"Date: 0{index + 1}/12/2026\n"
+            f"Donor: {donor}\n"
+            f"Amount in Words: {amount_words}\n"
+            f"Amount: {amount}"
+        )
+        for index, (donor, amount, amount_words) in enumerate(donors)
+    ]
+    uploaded = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        data={"category_id": str(temple_cat["id"])},
+        files=[
+            ("files", (f"same-temple-{index}.png", _make_image_bytes(), "image/png"))
+            for index in range(5)
+        ],
+    )
+    assert uploaded.status_code == 201
+    receipts = uploaded.json()
+    assert len(receipts) == 5
+
+    raw_text_iter = iter(raw_texts)
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_document_text",
+        lambda *_args, **_kwargs: OCRTextResult(
+            next(raw_text_iter), "tesseract", [], 1
+        ),
+    )
+    batch_id = receipts[0]["batch_id"]
+    scanned = client.post(
+        f"/api/v1/ocr/batches/{batch_id}",
+        headers=auth_headers,
+    )
+    assert scanned.status_code == 200
+    assert scanned.json()["processing_status"] == "completed"
+    assert len(scanned.json()["results"]) == 5
+
+    response = client.post(
+        "/api/v1/exports/receipts/consolidated-pdf",
+        headers=auth_headers,
+        json={"batch_id": batch_id, "batch_title": "Temple Donations"},
+    )
+    assert response.status_code == 200
+    pages = [page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages]
+    report_pages = [page for page in pages if "SRI VERIFICATION TEMPLE" in page]
+    report_text = "\n".join(report_pages)
+
+    assert len(report_pages) == 1
+    assert report_text.count("SRI VERIFICATION TEMPLE") == 1
+    assert report_text.count("Mysuru, Karnataka") == 1
+    assert "Temple Donations" in report_text
+    assert "Batch ID" in report_text
+    assert "Total number of receipts: 5" in report_text
+    assert "Total donation amount: ₹1,500.00" in report_text
+    assert "Combined Total: ₹1,500.00" in report_text
+    for index, (donor, amount, amount_words) in enumerate(donors):
+        assert donor in report_text
+        assert str(501 + index) in report_text
+        assert f"2026-12-0{index + 1}" in report_text
+        assert amount_words in report_text
+        assert f"₹{amount}.00" in report_text
+
+
+def test_bulk_batch_pdf_separates_two_temple_groups(
+    client, auth_headers, monkeypatch
+):
+    from app.routes import ocr as ocr_route
+
+    temple_cat = client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "Temple Groups"},
+    ).json()
+    records = [
+        ("Sri Ganesh Temple", "Mysuru", 601, "Ramesh", 200, "Two Hundred Only"),
+        ("Sri Ganesh Temple", "Mysuru", 602, "Suresh", 300, "Three Hundred Only"),
+        ("Chamundi Temple", "Mysuru Hill", 701, "Mahesh", 400, "Four Hundred Only"),
+        ("Chamundi Temple", "Mysuru Hill", 702, "Lakshmi", 600, "Six Hundred Only"),
+    ]
+    raw_texts = [
+        (
+            f"Temple Name: {temple}\n"
+            f"Address: {address}\n"
+            f"Receipt No: {receipt_no}\n"
+            "Date: 05/12/2026\n"
+            f"Donor: {donor}\n"
+            f"Amount in Words: {amount_words}\n"
+            f"Amount: {amount}"
+        )
+        for temple, address, receipt_no, donor, amount, amount_words in records
+    ]
+    uploaded = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        data={"category_id": str(temple_cat["id"])},
+        files=[
+            ("files", (f"temple-group-{index}.png", _make_image_bytes(), "image/png"))
+            for index in range(len(records))
+        ],
+    )
+    assert uploaded.status_code == 201
+    raw_text_iter = iter(raw_texts)
+    monkeypatch.setattr(
+        ocr_route,
+        "extract_document_text",
+        lambda *_args, **_kwargs: OCRTextResult(
+            next(raw_text_iter), "tesseract", [], 1
+        ),
+    )
+    batch_id = uploaded.json()[0]["batch_id"]
+    scanned = client.post(
+        f"/api/v1/ocr/batches/{batch_id}",
+        headers=auth_headers,
+    )
+    assert scanned.status_code == 200
+    assert scanned.json()["processing_status"] == "completed"
+
+    response = client.post(
+        "/api/v1/exports/receipts/consolidated-pdf",
+        headers=auth_headers,
+        json={"batch_id": batch_id},
+    )
+    assert response.status_code == 200
+    pages = [page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages]
+    report_text = "\n".join(page for page in pages if "Total number of receipts:" in page)
+
+    assert report_text.count("SRI GANESH TEMPLE") == 1
+    assert report_text.count("CHAMUNDI TEMPLE") == 1
+    assert report_text.count("Total number of receipts: 2") == 2
+    assert "Total donation amount: ₹500.00" in report_text
+    assert "Total donation amount: ₹1,000.00" in report_text
+    assert "Combined Total: ₹1,500.00" in report_text
+    for _, _, _, donor, _, _ in records:
+        assert donor in report_text
+
+
 def test_multipage_temple_export_does_not_repeat_temple_header(
     client, auth_headers, monkeypatch
 ):
@@ -280,3 +438,204 @@ def test_weasyprint_kannada_ottakshara_and_rupee_pdf_rendering(
     # Embedded Noto fonts should be present in the PDF font resources
     fonts = str(reader.pages[0].get("/Resources", {}).get("/Font", ""))
     assert fonts != ""
+
+
+def test_fuzzy_temple_grouping_missing_dates_and_amount_in_words_reconciliation(
+    client, auth_headers, monkeypatch
+):
+    from decimal import Decimal
+    from app.routes import ocr as ocr_route
+    from app.services.extraction_service import parse_amount_in_words, reconcile_amount_fields
+
+    # 1. Kannada & English amount-in-words parsing + discrepancy flagging + /- suffix
+    assert parse_amount_in_words("ಒಂದು ನೂರ ಐವತ್ತು ಮಾತ್ರ") == Decimal("150.00")
+    assert parse_amount_in_words("ಒಂದು ಸಾವಿರ ಮಾತ್ರ") == Decimal("1000.00")
+    assert parse_amount_in_words("Two Hundred Only") == Decimal("200.00")
+
+    from app.services.export_service import _parse_decimal_amount
+    assert _parse_decimal_amount("150/-") == Decimal("150")
+    assert _parse_decimal_amount("Rs. 1,000/-") == Decimal("1000")
+    assert _parse_decimal_amount("₹100/-") == Decimal("100")
+
+    discrepancy_fields = [
+        {"key": "amount_in_digits", "value": "500.00", "confidence": "high"},
+        {"key": "amount_in_words", "value": "ಒಂದು ನೂರ ಐವತ್ತು ಮಾತ್ರ", "confidence": "high"},
+    ]
+    discrepancy_warnings: list[str] = []
+    reconcile_amount_fields(discrepancy_fields, discrepancy_warnings)
+    assert discrepancy_fields[0]["confidence"] == "review"
+    assert any("differs from amount in words" in w for w in discrepancy_warnings)
+
+    # 2. Three receipts from the same temple with OCR spelling variations & missing dates
+    temple_cat = client.post(
+        "/api/v1/categories",
+        headers=auth_headers,
+        json={"name": "Temple OCR Variations"},
+    ).json()
+
+    samples = [
+        ("954.png",
+         "Temple Name: ಶ್ರೀ ಮುಖ್ಯಪ್ರಾಣ ಸ್ವಾಮಿ ದೇವಸ್ಥಾನ, ಉರುವಾಲು\n"
+         "Address: ಕಡಬಂಜಿಕಟ್ಟೆ, ಅಂಚೆ ಮತ್ತು ಗ್ರಾಮ, ಬಂಟ್ವಾಳ ತಾಲೂಕು, ದ.ಕ-574324\n"
+         "Receipt No: 954\nDonor: ಜ್ಯೋತಿ ಎಣ್ಮಕಜೆ\n"
+         "Amount in Words: ಒಂದು ನೂರ ಐವತ್ತು ಮಾತ್ರ\nAmount: 150"),
+        ("956.png",
+         "Temple Name: ಶ್ರೀ ಮುಖ್ಯಾಪ್ರಾಣ ಸ್ವಾಮಿ ದೇವಸ್ಥಾನ, ಉರುವಾಲು\n"
+         "Address: ಕುಡಂಬೆಟ್ಟು, ಅಂಚೆ ಮತ್ತು ಗ್ರಾಮ, ಬಂಟ್ವಾಳ ತಾಲೂಕು, ದ.ಕ-574324\n"
+         "Receipt No: 956\nDate: 02/02/2026\nDonor: ವಿಶ್ವ ರಂಜನ್ ಶೆಟ್ಟಿ\n"
+         "Amount in Words: ಒಂದು ಸಾವಿರ ಮಾತ್ರ\nAmount: 1000"),
+        ("953.png",
+         "Temple Name: ಶ್ರೀ ಮಂಜುನಾಥ ಸ್ವಾಮಿ ದೇವಸ್ಥಾನ, ಉರುವಾಲು\n"
+         "Address: ಕಡಂಬೆಟ್ಟು, ಅಂಬೆ ಮತ್ತು ಗ್ರಾಮ, ಬಂಟ್ವಾಳ ತಾಲೂಕು, ದ.ಕ-574324\n"
+         "Receipt No: 953\nDonor: ವನಿತಾ ಆಚಾರಿ\n"
+         "Amount in Words: ನೂರು ಮಾತ್ರ\nAmount: 100"),
+    ]
+    ids = []
+    for fname, raw_text in samples:
+        up = client.post(
+            "/api/v1/receipts",
+            headers=auth_headers,
+            data={"category_id": str(temple_cat["id"])},
+            files={"file": (fname, _make_image_bytes("PNG"), "image/png")},
+        )
+        assert up.status_code == 201
+        rid = up.json()["id"]
+        ids.append(rid)
+        monkeypatch.setattr(
+            ocr_route,
+            "extract_document_text",
+            lambda *_a, text=raw_text, **_kw: OCRTextResult(text, "tesseract", [], 1),
+        )
+        assert client.post(f"/api/v1/ocr/{rid}", headers=auth_headers).status_code == 200
+
+    resp = client.post(
+        "/api/v1/exports/receipts/pdf",
+        headers=auth_headers,
+        json={"receipt_ids": ids},
+    )
+    assert resp.status_code == 200
+    reader = PdfReader(BytesIO(resp.content))
+    page1_text = reader.pages[0].extract_text() or ""
+
+    # All 3 receipts merged into ONE temple group with total ₹1,250.00
+    assert "Total number of receipts: 3" in page1_text
+    assert "₹1,250.00" in page1_text
+    assert "954" in page1_text and "956" in page1_text and "953" in page1_text
+    # Only the receipt with an actual date shows a date; blank dates are "—" (not today's upload date)
+    assert "02/02/2026" in page1_text or "2026-02-02" in page1_text
+    assert "across 1 group(s)" in page1_text
+
+
+def test_descending_amount_sorting_example_and_1000_plus_receipts_scale():
+    import json
+    import re
+    import time
+    from datetime import datetime
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from app.services.export_service import consolidated_category_report_pdf
+
+    def _make_doc(rid: int, temple: str, addr: str, rec_no: str, donor: str, amount_val: str | None, ext_amt: Decimal | None):
+        receipt = SimpleNamespace(
+            id=rid,
+            original_filename=f"r_{rid}.png",
+            file_path=f"r_{rid}.png",
+            upload_date=datetime(2026, 12, 1, 10, 0),
+            processing_status="processed",
+            category_name="Temple",
+        )
+        fields = [
+            {"key": "temple_name", "label": "Temple Name", "value": temple, "confidence": "high"},
+            {"key": "temple_address", "label": "Temple Address", "value": addr, "confidence": "high"},
+            {"key": "receipt_number", "label": "Receipt Number", "value": rec_no, "confidence": "high"},
+            {"key": "donor_name", "label": "Donor Name", "value": donor, "confidence": "high"},
+            {"key": "amount_in_digits", "label": "Amount in Digits", "value": amount_val, "confidence": "high" if amount_val else "not_found"},
+        ]
+        extraction = SimpleNamespace(
+            receipt_id=rid,
+            raw_text="",
+            engine="gemini",
+            status="reviewed",
+            fields_json=json.dumps(fields, ensure_ascii=False),
+            extracted_amount=ext_amt,
+            extracted_date=datetime(2026, 12, 1),
+            extracted_merchant=temple,
+            extracted_donor=donor,
+            extracted_receipt_number=rec_no,
+            extracted_payment_method="Cash",
+            items=[],
+        )
+        return receipt, extraction
+
+    # 1. Exact 5-receipt example: 5000, 4500, 9000, 690, 150
+    ex_amounts = ["5000", "4500", "9000", "690", "150"]
+    ex_docs = [
+        _make_doc(i, "Sri Example Temple", "Mysuru 570001", f"EX-{i}", f"Donor-{amt}", amt, Decimal(amt))
+        for i, amt in enumerate(ex_amounts, start=1)
+    ]
+    ex_pdf, _ = consolidated_category_report_pdf(ex_docs, append_originals=False)
+    ex_text = PdfReader(ex_pdf).pages[0].extract_text() or ""
+    pos_9000 = ex_text.index("Donor-9000")
+    pos_5000 = ex_text.index("Donor-5000")
+    pos_4500 = ex_text.index("Donor-4500")
+    pos_690 = ex_text.index("Donor-690")
+    pos_150 = ex_text.index("Donor-150")
+    assert pos_9000 < pos_5000 < pos_4500 < pos_690 < pos_150
+    assert "₹19,340.00" in ex_text
+
+    # 2. Scale test: 1,050 receipts (1,000 in Temple A incl. 10 missing amounts + 50 in Temple B)
+    scale_docs = []
+    expected_a_total = Decimal("0.00")
+    for i in range(1, 1001):
+        if i % 100 == 0:
+            # 10 records with missing/invalid amounts -> must sort to bottom of Temple A
+            scale_docs.append(_make_doc(i, "Temple Alpha", "Mangaluru 575001", f"A-{i}", f"AlphaMissing-{i}", None, None))
+        else:
+            amt = Decimal(((i * 73) % 9500) + 50)
+            expected_a_total += amt
+            scale_docs.append(_make_doc(i, "Temple Alpha", "Mangaluru 575001", f"A-{i}", f"AlphaDonor-{i}", str(amt), amt))
+
+    expected_b_total = Decimal("0.00")
+    for j in range(1, 51):
+        amt = Decimal(((j * 137) % 4000) + 100)
+        expected_b_total += amt
+        scale_docs.append(_make_doc(2000 + j, "Temple Beta", "Udupi 576101", f"B-{j}", f"BetaDonor-{j}", str(amt), amt))
+
+    t0 = time.perf_counter()
+    pdf_out, _ = consolidated_category_report_pdf(scale_docs, append_originals=False)
+    elapsed = time.perf_counter() - t0
+    print(f"\n[SCALE] 1,050 receipts consolidated PDF generated in {elapsed:.2f}s")
+
+    reader = PdfReader(pdf_out)
+    pages_text = [p.extract_text() or "" for p in reader.pages]
+    full_text = "\n".join(pages_text)
+
+    # Verify separate groups and exact totals
+    assert "Total number of receipts: 1000" in full_text
+    assert f"₹{expected_a_total:,.2f}" in full_text
+    assert "Total number of receipts: 50" in full_text
+    assert f"₹{expected_b_total:,.2f}" in full_text
+    assert f"Combined Total: ₹{(expected_a_total + expected_b_total):,.2f}" in full_text
+
+    # Verify every record appears once and Temple A amounts are strictly descending across all pages
+    alpha_section = full_text.split("TEMPLE BETA")[0]
+    for i in range(1, 1001):
+        assert f"A-{i}" in alpha_section
+
+    row_pattern = re.compile(r"A-(\d+)\s+\S+\s+Alpha(Donor|Missing)-(\d+)\s+—\s+(₹[\d,]+\.\d{2}|—)")
+    parsed_alpha_rows = row_pattern.findall(alpha_section)
+    assert len(parsed_alpha_rows) == 1000
+
+    seen_valid = True
+    prev_amt = None
+    for rec_idx, kind_tag, donor_idx, amt_str in parsed_alpha_rows:
+        assert rec_idx == donor_idx  # donor name & receipt number stay paired
+        if amt_str == "—":
+            seen_valid = False
+            assert kind_tag == "Missing"
+        else:
+            assert seen_valid is True  # no valid amount may appear after a missing amount
+            val = Decimal(amt_str.replace("₹", "").replace(",", ""))
+            if prev_amt is not None:
+                assert prev_amt >= val
+            prev_amt = val

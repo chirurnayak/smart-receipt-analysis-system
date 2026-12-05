@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import {
   assignReceiptCategory,
-  generateBatchPdf,
+  generateGroupedBatchPdf,
   getErrorMessage,
   getReceiptBatch,
   listExtractionTemplates,
@@ -344,7 +344,7 @@ function BulkUploadPanel({
       }))
       setStage(3)
       setStage(4)
-      const report = await generateBatchPdf(batchId, batchTitle.trim() || null, includeRawText)
+      const report = await generateGroupedBatchPdf(batchId, batchTitle.trim() || null, includeRawText)
       setReportAvailable(true)
       setError('')
       setStage(5)
@@ -494,7 +494,7 @@ function BulkUploadPanel({
           }
         }
       }
-      const report = await generateBatchPdf(activeBatchId, batchTitle.trim() || null, includeRawText)
+      const report = await generateGroupedBatchPdf(activeBatchId, batchTitle.trim() || null, includeRawText)
       setReportAvailable(true)
       void refreshBatchHistory()
       saveConsolidatedPdf(report.blob, report.filename)

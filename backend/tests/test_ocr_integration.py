@@ -1493,6 +1493,9 @@ def test_batch_ocr_keeps_partial_results_and_persists_consolidated_pdf(
     assert len(report_pages) >= 3
     report_text = "\n".join(page.extract_text() or "" for page in report_pages)
     assert "Batch ID" in report_text
+    assert "CORNER SHOP" in report_text
+    assert "OCR failed for: failure.png" in report_text
+    assert "OCR failed" in report_text
     assert "Combined expenditure" not in report_text
 
     db = SessionLocal()

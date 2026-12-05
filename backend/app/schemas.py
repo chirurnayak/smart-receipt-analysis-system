@@ -289,7 +289,7 @@ class SaveReceiptExtraction(BaseModel):
 
 
 class ReceiptPdfRequest(BaseModel):
-    receipt_ids: list[int] | None = Field(default=None, min_length=1, max_length=500)
+    receipt_ids: list[int] | None = Field(default=None, min_length=1, max_length=5000)
     category_id: int | None = Field(default=None, gt=0)
     uncategorized: bool = False
     date_from: datetime | None = None

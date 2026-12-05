@@ -7,7 +7,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from ..auth import get_current_user
 from ..models import Category, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
@@ -69,11 +69,11 @@ def _load_receipt_documents(
     )
     if receipt_ids:
         query = query.filter(Receipt.id.in_(receipt_ids))
-    receipts = query.order_by(Receipt.upload_date.desc()).limit(501).all()
+    receipts = query.options(joinedload(Receipt.category)).order_by(Receipt.upload_date.desc()).limit(5001).all()
     if receipt_ids and len(receipts) != len(receipt_ids):
         raise HTTPException(status_code=404, detail="One or more receipts were not found")
-    if len(receipts) > 500:
-        raise HTTPException(status_code=422, detail="Limit filtered exports to 500 receipts")
+    if len(receipts) > 5000:
+        raise HTTPException(status_code=422, detail="Limit filtered exports to 5000 receipts")
     if not receipts:
         raise HTTPException(status_code=404, detail="No receipts match the export filters")
     ordered_ids = (
@@ -82,10 +82,15 @@ def _load_receipt_documents(
         else [receipt.id for receipt in receipts]
     )
 
-    extractions = db.query(ReceiptExtraction).filter(
-        ReceiptExtraction.user_id == current_user.id,
-        ReceiptExtraction.receipt_id.in_(ordered_ids),
-    ).all()
+    extractions = (
+        db.query(ReceiptExtraction)
+        .options(joinedload(ReceiptExtraction.items))
+        .filter(
+            ReceiptExtraction.user_id == current_user.id,
+            ReceiptExtraction.receipt_id.in_(ordered_ids),
+        )
+        .all()
+    )
     extraction_by_receipt = {item.receipt_id: item for item in extractions}
     if require_extraction and len(extraction_by_receipt) != len(ordered_ids):
         raise HTTPException(status_code=409, detail="Run OCR and save extraction for every selected receipt before exporting")
@@ -275,15 +280,39 @@ def export_consolidated_pdf(
         ReceiptExtraction.receipt_id.in_(receipt_ids),
     ).all()
     extraction_by_receipt = {item.receipt_id: item for item in extractions}
-    documents = [(receipt_by_id[receipt_id], extraction_by_receipt.get(receipt_id)) for receipt_id in receipt_ids]
     try:
-        output = consolidated_receipt_pdf(
-            documents,
-            batch_title=payload.batch_title,
-            include_raw_text=payload.include_raw_text,
-            batch_id=batch.id if batch else None,
-            source_pdf_path=source_pdf_path,
-        )
+        if batch is not None:
+            documents = [
+                (
+                    receipt,
+                    extraction_by_receipt.get(receipt.id)
+                    if receipt.processing_status == "processed"
+                    else None,
+                )
+                for receipt in receipts
+            ]
+            file_items = [
+                (receipt.original_filename, resolve_receipt_path(receipt.file_path))
+                for receipt in receipts
+            ]
+            output, _warnings = consolidated_category_report_pdf(
+                documents,
+                file_items=file_items,
+                include_raw_text=payload.include_raw_text,
+                append_originals=True,
+                report_title=payload.batch_title,
+                batch_id=batch.id,
+            )
+        else:
+            documents = [
+                (receipt_by_id[receipt_id], extraction_by_receipt.get(receipt_id))
+                for receipt_id in receipt_ids
+            ]
+            output = consolidated_receipt_pdf(
+                documents,
+                batch_title=payload.batch_title,
+                include_raw_text=payload.include_raw_text,
+            )
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if batch is not None:

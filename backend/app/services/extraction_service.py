@@ -584,3 +584,116 @@ def organize_extraction_sections(
         })
 
     return result_fields
+
+
+_EN_UNITS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventeen_": 17, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_EN_SCALES = {"hundred": 100, "thousand": 1000, "lakh": 100000, "lakhs": 100000}
+
+_KN_NUMBERS = {
+    "ಒಂದು": 1, "ಒಂದ": 1,
+    "ಎರಡು": 2, "ಇನ್ನೂರು": 200, "ಇನ್ನೂರ": 200,
+    "ಮೂರು": 3, "ಮುನ್ನೂರು": 300, "ಮುನ್ನೂರ": 300,
+    "ನಾಲ್ಕು": 4, "ನಾನೂರು": 400, "ನಾನೂರ": 400,
+    "ಐದು": 5, "ಐನೂರು": 500, "ಐನೂರ": 500,
+    "ಆರು": 6, "ಆರುನೂರು": 600, "ಆರ್ನೂರು": 600,
+    "ಏಳು": 7, "ಏಳುನೂರು": 700, "ಏಳ್ನೂರು": 700,
+    "ಎಂಟು": 8, "ಎಂಟುನೂರು": 800, "ಎಂಟು ನೂರು": 800,
+    "ಒಂಬತ್ತು": 9, "ಒಂಬೈನೂರು": 900,
+    "ಹತ್ತು": 10, "ಹನ್ನೊಂದು": 11, "ಹನ್ನೆರಡು": 12, "ಹದಿಮೂರು": 13, "ಹದಿನಾಲ್ಕು": 14,
+    "ಹದಿನೈದು": 15, "ಹದಿನಾರು": 16, "ಹದಿನೇಳು": 17, "ಹದಿನೆಂಟು": 18, "ಹತ್ತೊಂಬತ್ತು": 19,
+    "ಇಪ್ಪತ್ತು": 20, "ಮೂವತ್ತು": 30, "ನಲವತ್ತು": 40, "ಐವತ್ತು": 50,
+    "ಅರವತ್ತು": 60, "ಎಪ್ಪತ್ತು": 70, "ಎಂಬತ್ತು": 80, "ತೊಂಬತ್ತು": 90,
+}
+_KN_SCALES = {
+    "ನೂರು": 100, "ನೂರ": 100,
+    "ಸಾವಿರ": 1000, "ಸಾವಿರದ": 1000,
+    "ಲಕ್ಷ": 100000, "ಲಕ್ಷದ": 100000,
+}
+
+
+def parse_amount_in_words(value: str | None) -> Decimal | None:
+    if not value or not value.strip():
+        return None
+    cleaned = re.sub(r"[,.\-–—()/]", " ", value.strip())
+    tokens = [tok.strip() for tok in cleaned.split() if tok.strip()]
+    if not tokens:
+        return None
+
+    total = 0
+    current = 0
+    matched = False
+
+    for token in tokens:
+        low = token.casefold()
+        if low in {"rupees", "rupee", "rs", "only", "and", "ಮಾತ್ರ", "ರೂಪಾಯಿ", "ರೂಪಾಯಿಗಳು"}:
+            continue
+        if low in _EN_UNITS:
+            current += _EN_UNITS[low]
+            matched = True
+        elif low in _EN_SCALES:
+            scale = _EN_SCALES[low]
+            if current == 0:
+                current = 1
+            current *= scale
+            if scale >= 1000:
+                total += current
+                current = 0
+            matched = True
+        elif token in _KN_NUMBERS:
+            val = _KN_NUMBERS[token]
+            current += val
+            matched = True
+        elif token in _KN_SCALES:
+            scale = _KN_SCALES[token]
+            if current == 0:
+                current = 1
+            current *= scale
+            if scale >= 1000:
+                total += current
+                current = 0
+            matched = True
+
+    result = total + current
+    if not matched or result <= 0:
+        return None
+    return Decimal(result).quantize(Decimal("0.01"))
+
+
+def reconcile_amount_fields(fields: list[dict[str, Any]], warnings: list[str]) -> None:
+    digit_field = next(
+        (f for f in fields if f.get("key") in {"amount_in_digits", "total_amount", "amount"}),
+        None,
+    )
+    words_field = next(
+        (f for f in fields if f.get("key") == "amount_in_words"),
+        None,
+    )
+    if not words_field or not words_field.get("value"):
+        return
+    words_amount = parse_amount_in_words(str(words_field["value"]))
+    if words_amount is None:
+        return
+
+    if digit_field and digit_field.get("value"):
+        text_val = re.sub(r"/-\s*$", "", str(digit_field["value"]).strip())
+        cleaned = re.sub(r"[^\d,.-]", "", text_val).replace(",", "").lstrip(".").rstrip(".-")
+        try:
+            digit_amount = Decimal(cleaned).quantize(Decimal("0.01"))
+        except InvalidOperation:
+            digit_amount = None
+        if digit_amount is not None and digit_amount != words_amount:
+            digit_field["confidence"] = "review"
+            warnings.append(
+                f"Numeric amount (₹{digit_amount:.2f}) differs from amount in words (₹{words_amount:.2f}); marked for review."
+            )
+    elif digit_field is not None:
+        warnings.append(
+            f"Numeric amount was not recognized; amount in words suggests ₹{words_amount:.2f} (marked for manual review)."
+        )

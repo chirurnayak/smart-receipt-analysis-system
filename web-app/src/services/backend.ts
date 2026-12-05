@@ -474,7 +474,7 @@ export async function downloadConsolidatedPdf(
   saveBlob(data, filename)
 }
 
-export async function generateBatchPdf(
+export async function generateGroupedBatchPdf(
   batchId: string,
   batchTitle: string | null,
   includeRawText: boolean,

@@ -44,11 +44,13 @@ from ..services.extraction_service import (
     legacy_field_map,
     organize_extraction_sections,
     parse_date,
+    reconcile_amount_fields,
 )
 from ..services.gemini_service import GeminiProcessingError, extract_with_gemini, infer_section
 from ..services.ocr_service import (
     OCRProcessingError,
     OCRTextResult,
+    extract_amount_box_value,
     extract_document_text,
     is_usable_ocr_text,
 )
@@ -513,6 +515,20 @@ def _process_receipt(
     if category_all_fields:
         fields = _order_and_complete_category_fields(fields, category_all_fields)
 
+    # If numeric amount is still missing, attempt focused amount-box OCR on the image
+    amount_field = next(
+        (f for f in fields if f.get("key") in {"amount_in_digits", "total_amount", "amount"}),
+        None,
+    )
+    if amount_field is not None and not amount_field.get("value"):
+        box_amount = extract_amount_box_value(path)
+        if box_amount:
+            amount_field["value"] = box_amount
+            amount_field["confidence"] = "review"
+            warnings.append(f"Handwritten amount box read as ₹{box_amount} (marked for review).")
+
+    reconcile_amount_fields(fields, warnings)
+
     usable_raw_text = re.sub(r"(?m)^--- Page \d+ ---\s*$", "", raw_text)
     usable_raw_text = usable_raw_text.replace("[Page could not be rendered]", "").strip()
     has_usable_data = bool(
@@ -711,7 +727,8 @@ def _amount_value(fields: list[dict]) -> Decimal | None:
             continue
         if field.get("confidence") not in {"high", "manual"}:
             return None
-        amount_text = re.sub(r"[^\d,.-]", "", field["value"]).replace(",", "")
+        amount_text = re.sub(r"/-\s*$", "", field["value"].strip())
+        amount_text = re.sub(r"[^\d,.-]", "", amount_text).replace(",", "").lstrip(".").rstrip(".-")
         try:
             amount = Decimal(amount_text)
         except InvalidOperation:

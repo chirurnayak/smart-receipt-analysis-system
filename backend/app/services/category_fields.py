@@ -213,7 +213,8 @@ def parse_category_fields_json(fields_json: str | None) -> list[dict[str, Any]]:
 def _parse_numeric_amount(value: Any) -> Decimal | None:
     if value is None:
         return None
-    cleaned = re.sub(r"[^\d,.-]", "", str(value)).replace(",", "")
+    text = re.sub(r"/-\s*$", "", str(value).strip())
+    cleaned = re.sub(r"[^\d,.-]", "", text).replace(",", "").lstrip(".").rstrip(".-")
     if not cleaned or cleaned in {"-", ".", "-."}:
         return None
     try:

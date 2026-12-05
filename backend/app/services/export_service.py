@@ -3,6 +3,7 @@ import os
 import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -234,12 +235,13 @@ def receipt_documents_pdf(
     return output
 
 
-def _confirmed_receipt_amount(extraction: ReceiptExtraction) -> Decimal | None:
-    fields = json.loads(extraction.fields_json)
+def _confirmed_receipt_amount(extraction: ReceiptExtraction, fields: list[dict] | None = None) -> Decimal | None:
+    if fields is None:
+        fields = json.loads(extraction.fields_json)
     def amount_priority(field: dict) -> int:
         key = str(field.get("key") or "").casefold()
         label = " ".join(str(field.get("label") or "").casefold().split())
-        if key in {"total_amount", "grand_total"} or label in {"grand total", "total amount"}:
+        if key in {"total_amount", "grand_total", "amount_in_digits"} or label in {"grand total", "total amount", "amount in digits"}:
             return 0
         if key == "amount" or label == "amount":
             return 1
@@ -255,7 +257,8 @@ def _confirmed_receipt_amount(extraction: ReceiptExtraction) -> Decimal | None:
         key=amount_priority,
     )
     for field in candidates:
-        value = re.sub(r"[^\d,.-]", "", str(field["value"])).replace(",", "")
+        text = re.sub(r"/-\s*$", "", str(field["value"]).strip())
+        value = re.sub(r"[^\d,.-]", "", text).replace(",", "").lstrip(".").rstrip(".-")
         try:
             amount = Decimal(value)
         except InvalidOperation:
@@ -456,7 +459,8 @@ def receipt_documents_excel(
 def _parse_decimal_amount(raw_value: str | None) -> Decimal | None:
     if not raw_value:
         return None
-    cleaned = re.sub(r"[^\d,.-]", "", str(raw_value)).replace(",", "")
+    text = re.sub(r"/-\s*$", "", str(raw_value).strip())
+    cleaned = re.sub(r"[^\d,.-]", "", text).replace(",", "").lstrip(".").rstrip(".-")
     if not cleaned or cleaned in {"-", ".", "-."}:
         return None
     try:
@@ -466,14 +470,18 @@ def _parse_decimal_amount(raw_value: str | None) -> Decimal | None:
     return amount if amount >= 0 else None
 
 
-def _consolidated_receipt_amount(extraction: ReceiptExtraction | None) -> tuple[Decimal | None, bool]:
+def _consolidated_receipt_amount(
+    extraction: ReceiptExtraction | None,
+    fields: list[dict] | None = None,
+) -> tuple[Decimal | None, bool]:
     if extraction is None:
         return None, False
-    confirmed = _confirmed_receipt_amount(extraction)
+    if fields is None:
+        fields = json.loads(extraction.fields_json)
+    confirmed = _confirmed_receipt_amount(extraction, fields=fields)
     if confirmed is not None:
         return confirmed, True
-    fields = json.loads(extraction.fields_json)
-    for target_key in ("total_amount", "grand_total", "amount"):
+    for target_key in ("amount_in_digits", "total_amount", "grand_total", "amount"):
         for field in fields:
             key = str(field.get("key") or "").casefold()
             label = " ".join(str(field.get("label") or "").casefold().split())
@@ -798,31 +806,19 @@ def grouped_temple_pdf(
             or "Unknown Temple"
         )
         temple_address = _field_lookup(fields, "temple_address", "merchant_address", "address")
-        norm_name = " ".join(temple_name.casefold().split())
+        norm_name = _normalize_entity_text(temple_name)
+        norm_addr = _normalize_entity_text(temple_address)
+        pin = _extract_pin_code(temple_address) or _extract_pin_code(temple_name)
 
-        # Match existing group by temple name when address is missing on either side,
-        # or separate if two distinct addresses exist for the same temple name.
-        matched_key = None
-        for existing_key, existing_group in groups.items():
-            if existing_group["norm_name"] != norm_name:
-                continue
-            existing_addr = existing_group["norm_address"]
-            norm_addr = " ".join(temple_address.casefold().split())
-            if not existing_addr or not norm_addr or existing_addr == norm_addr:
-                matched_key = existing_key
-                if not existing_addr and temple_address:
-                    existing_group["address"] = temple_address
-                    existing_group["norm_address"] = norm_addr
-                break
-
+        matched_key = _find_matching_entity_group(groups, temple_name, temple_address)
         if matched_key is None:
-            norm_addr = " ".join(temple_address.casefold().split())
             matched_key = f"{norm_name}::{norm_addr}"
             groups[matched_key] = {
                 "name": temple_name,
                 "norm_name": norm_name,
                 "address": temple_address,
                 "norm_address": norm_addr,
+                "pin": pin,
                 "records": [],
             }
 
@@ -831,10 +827,7 @@ def grouped_temple_pdf(
             or extraction.extracted_receipt_number
             or "—"
         )
-        date_str = _field_lookup(fields, "receipt_date", "date", "transaction_date")
-        parsed_date = extraction.extracted_date or receipt.upload_date
-        if not date_str and parsed_date:
-            date_str = parsed_date.strftime("%d/%m/%Y")
+        date_str, parsed_date = _receipt_date_display(fields, extraction)
         donor_name = (
             _field_lookup(fields, "donor_name", "payer_name", "customer_name")
             or extraction.extracted_donor
@@ -865,7 +858,13 @@ def grouped_temple_pdf(
         if group_idx > 0:
             story.append(PageBreak())
 
-        records = group["records"]
+        records = sorted(
+            group["records"],
+            key=lambda rec: (
+                rec["amount"] is None,
+                -(rec["amount"] if rec["amount"] is not None else Decimal("0")),
+            ),
+        )
         dates = [r["parsed_date"] for r in records if r["parsed_date"] is not None]
         if date_from and date_to:
             date_range_text = f"{date_from.strftime('%d/%m/%Y')} – {date_to.strftime('%d/%m/%Y')}"
@@ -955,6 +954,82 @@ def _draw_page_number(canvas, doc) -> None:
     canvas.restoreState()
 
 
+def _extract_pin_code(text: str) -> str | None:
+    match = re.search(r"\b(\d{6})\b", text or "")
+    return match.group(1) if match else None
+
+
+def _normalize_entity_text(text: str) -> str:
+    cleaned = re.sub(r"[?.,;:!\"'()\[\]{}/\\\-–—]+", " ", (text or "").casefold())
+    return " ".join(cleaned.split())
+
+
+def _clean_score(text: str) -> tuple[int, int]:
+    """Higher score = fewer '?' artifacts and more characters."""
+    return (-text.count("?"), len(text.strip()))
+
+
+def _find_matching_entity_group(
+    entities: dict[str, dict],
+    entity_name: str,
+    entity_address: str,
+) -> str | None:
+    norm_name = _normalize_entity_text(entity_name)
+    norm_addr = _normalize_entity_text(entity_address)
+    pin = _extract_pin_code(entity_address) or _extract_pin_code(entity_name)
+
+    for existing_key, existing_group in entities.items():
+        existing_name = existing_group["norm_name"]
+        existing_addr = existing_group["norm_address"]
+        existing_pin = existing_group.get("pin")
+
+        # Safeguard: different 6-digit PIN codes always denote different locations.
+        if pin and existing_pin and pin != existing_pin:
+            continue
+
+        name_sim = SequenceMatcher(None, norm_name, existing_name).ratio()
+        addr_sim = (
+            SequenceMatcher(None, norm_addr, existing_addr).ratio()
+            if norm_addr and existing_addr
+            else 0.0
+        )
+
+        same_name = norm_name == existing_name
+        compatible_addr = (
+            not norm_addr
+            or not existing_addr
+            or norm_addr == existing_addr
+            or addr_sim >= 0.72
+        )
+        same_pin_and_addr = bool(pin and existing_pin and pin == existing_pin and addr_sim >= 0.68)
+
+        if (same_name and compatible_addr) or (
+            name_sim >= 0.65 and (same_pin_and_addr or addr_sim >= 0.72)
+        ):
+            if _clean_score(entity_name) > _clean_score(existing_group["name"]):
+                existing_group["name"] = entity_name
+                existing_group["norm_name"] = norm_name
+            if entity_address and (
+                not existing_group["address"]
+                or _clean_score(entity_address) > _clean_score(existing_group["address"])
+            ):
+                existing_group["address"] = entity_address
+                existing_group["norm_address"] = norm_addr
+            if pin and not existing_pin:
+                existing_group["pin"] = pin
+            return existing_key
+
+    return None
+
+
+def _receipt_date_display(fields: list[dict], ext: ReceiptExtraction | None) -> tuple[str, datetime | None]:
+    date_str = _field_lookup(fields, "receipt_date", "date", "transaction_date")
+    parsed_date = ext.extracted_date if ext and ext.extracted_date else None
+    if not date_str and parsed_date:
+        date_str = parsed_date.strftime("%d/%m/%Y")
+    return date_str or "—", parsed_date
+
+
 def _category_kind(category_name: str, fields: list[dict]) -> str:
     lowered = category_name.casefold()
     if "temple" in lowered or _field_lookup(fields, "temple_name"):
@@ -964,6 +1039,14 @@ def _category_kind(category_name: str, fields: list[dict]) -> str:
     return "general"
 
 
+def _ocr_status_placeholder(receipt: Receipt) -> str:
+    if receipt.processing_status == "failed":
+        return "OCR failed"
+    if receipt.processing_status == "processed":
+        return "OCR unavailable"
+    return "Pending OCR"
+
+
 def consolidated_category_report_pdf(
     documents: list[tuple[Receipt, ReceiptExtraction | None]],
     file_items: list[tuple[str, Path]] | None = None,
@@ -971,6 +1054,8 @@ def consolidated_category_report_pdf(
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     append_originals: bool = True,
+    report_title: str | None = None,
+    batch_id: str | None = None,
 ) -> tuple[BytesIO, list[str]]:
     """Build one consolidated A4 PDF grouped by category and entity using WeasyPrint + Jinja2."""
     warnings: list[str] = []
@@ -981,13 +1066,20 @@ def consolidated_category_report_pdf(
 
     category_groups: dict[tuple[str, str], dict[str, dict]] = {}
     unscanned_files: list[str] = []
+    failed_files: list[str] = []
+    unavailable_files: list[str] = []
 
     for receipt, extraction in documents:
         fields = _normalized_fields(extraction) if extraction is not None else []
         category_label = receipt.category_name or _receipt_category_label(receipt, extraction) or "Uncategorized"
         kind = _category_kind(category_label, fields)
         if extraction is None:
-            unscanned_files.append(receipt.original_filename)
+            if receipt.processing_status == "failed":
+                failed_files.append(receipt.original_filename)
+            elif receipt.processing_status == "processed":
+                unavailable_files.append(receipt.original_filename)
+            else:
+                unscanned_files.append(receipt.original_filename)
 
         if kind == "temple":
             entity_name = (
@@ -1006,21 +1098,11 @@ def consolidated_category_report_pdf(
 
         cat_key = (kind, category_label)
         entities = category_groups.setdefault(cat_key, {})
-        norm_name = " ".join(entity_name.casefold().split())
-        norm_addr = " ".join(entity_address.casefold().split())
+        norm_name = _normalize_entity_text(entity_name)
+        norm_addr = _normalize_entity_text(entity_address)
+        pin = _extract_pin_code(entity_address) or _extract_pin_code(entity_name)
 
-        matched_key = None
-        for existing_key, existing_group in entities.items():
-            if existing_group["norm_name"] != norm_name:
-                continue
-            existing_addr = existing_group["norm_address"]
-            if not existing_addr or not norm_addr or existing_addr == norm_addr:
-                matched_key = existing_key
-                if not existing_addr and entity_address:
-                    existing_group["address"] = entity_address
-                    existing_group["norm_address"] = norm_addr
-                break
-
+        matched_key = _find_matching_entity_group(entities, entity_name, entity_address)
         if matched_key is None:
             matched_key = f"{norm_name}::{norm_addr}"
             entities[matched_key] = {
@@ -1028,6 +1110,7 @@ def consolidated_category_report_pdf(
                 "norm_name": norm_name,
                 "address": entity_address,
                 "norm_address": norm_addr,
+                "pin": pin,
                 "category_label": category_label,
                 "kind": kind,
                 "documents": [],
@@ -1035,9 +1118,17 @@ def consolidated_category_report_pdf(
 
         entities[matched_key]["documents"].append((receipt, extraction, fields))
 
+    if failed_files:
+        warnings.append(
+            f"OCR failed for: {', '.join(failed_files)} (included with unavailable fields)."
+        )
     if unscanned_files:
         warnings.append(
             f"OCR not yet run for: {', '.join(unscanned_files)} (included with pending status)."
+        )
+    if unavailable_files:
+        warnings.append(
+            f"OCR data is unavailable for: {', '.join(unavailable_files)} (included with missing fields)."
         )
 
     rendered_groups: list[dict] = []
@@ -1047,45 +1138,60 @@ def consolidated_category_report_pdf(
         for group in entities.values():
             docs = group["documents"]
             dates = [
-                (ext.extracted_date if ext and ext.extracted_date else receipt.upload_date)
-                for receipt, ext, _ in docs
+                ext.extracted_date
+                for _receipt, ext, _ in docs
+                if ext and ext.extracted_date
             ]
-            valid_dates = [d for d in dates if d is not None]
             if date_from and date_to:
                 date_range_text = f"{date_from.strftime('%d/%m/%Y')} – {date_to.strftime('%d/%m/%Y')}"
-            elif valid_dates:
-                min_dt = min(valid_dates).strftime("%d/%m/%Y")
-                max_dt = max(valid_dates).strftime("%d/%m/%Y")
+            elif dates:
+                min_dt = min(dates).strftime("%d/%m/%Y")
+                max_dt = max(dates).strftime("%d/%m/%Y")
                 date_range_text = min_dt if min_dt == max_dt else f"{min_dt} – {max_dt}"
             else:
-                date_range_text = "All dates"
+                date_range_text = "Not specified"
+
+            def _resolve_doc_amount(ext_row: ReceiptExtraction | None, norm_fields: list[dict]) -> Decimal | None:
+                val = ext_row.extracted_amount if ext_row and ext_row.extracted_amount is not None else None
+                if val is None and ext_row is not None:
+                    val, _ = _consolidated_receipt_amount(ext_row, fields=norm_fields)
+                return Decimal(val) if val is not None else None
+
+            sorted_docs = [
+                (amt, receipt, ext, fields)
+                for amt, _idx, receipt, ext, fields in sorted(
+                    (
+                        (_resolve_doc_amount(ext, fields), idx, receipt, ext, fields)
+                        for idx, (receipt, ext, fields) in enumerate(docs)
+                    ),
+                    key=lambda entry: (
+                        entry[0] is None,
+                        -(entry[0] if entry[0] is not None else Decimal("0")),
+                        entry[1],
+                    ),
+                )
+            ]
 
             group_total = Decimal("0.00")
             rows: list[dict] = []
             payment_totals: dict[str, tuple[int, Decimal]] = {}
 
             if kind == "temple":
-                for sl_no, (receipt, ext, fields) in enumerate(docs, start=1):
+                for sl_no, (amt_val, receipt, ext, fields) in enumerate(sorted_docs, start=1):
                     receipt_no = (
                         _field_lookup(fields, "receipt_number", "invoice_number", "receipt_code", "transaction_id")
                         or (ext.extracted_receipt_number if ext else None)
                         or "—"
                     )
-                    date_str = _field_lookup(fields, "receipt_date", "date", "transaction_date")
-                    if not date_str:
-                        dt = ext.extracted_date if ext and ext.extracted_date else receipt.upload_date
-                        date_str = dt.strftime("%d/%m/%Y") if dt else "—"
+                    date_str, _ = _receipt_date_display(fields, ext)
                     donor = (
                         _field_lookup(fields, "donor_name", "payer_name", "customer_name")
                         or (ext.extracted_donor if ext else None)
-                        or ("Pending OCR" if ext is None else "—")
+                        or (_ocr_status_placeholder(receipt) if ext is None else "—")
                     )
                     amt_words = _field_lookup(fields, "amount_in_words") or "—"
-                    amt_val = ext.extracted_amount if ext and ext.extracted_amount is not None else None
-                    if amt_val is None and ext is not None:
-                        amt_val, _ = _consolidated_receipt_amount(ext)
                     if amt_val is not None:
-                        amt_dec = Decimal(amt_val)
+                        amt_dec = amt_val
                         group_total += amt_dec
                         amt_text = f"₹{amt_dec:,.2f}"
                     else:
@@ -1112,22 +1218,16 @@ def consolidated_category_report_pdf(
 
             elif kind == "vegetable":
                 sl_no = 1
-                for receipt, ext, fields in docs:
+                for rec_amt, receipt, ext, fields in sorted_docs:
                     receipt_no = (
                         _field_lookup(fields, "receipt_number", "invoice_number", "receipt_code", "transaction_id")
                         or (ext.extracted_receipt_number if ext else None)
                         or "—"
                     )
-                    date_str = _field_lookup(fields, "receipt_date", "date", "transaction_date")
-                    if not date_str:
-                        dt = ext.extracted_date if ext and ext.extracted_date else receipt.upload_date
-                        date_str = dt.strftime("%d/%m/%Y") if dt else "—"
+                    date_str, _ = _receipt_date_display(fields, ext)
 
-                    rec_amt = ext.extracted_amount if ext and ext.extracted_amount is not None else None
-                    if rec_amt is None and ext is not None:
-                        rec_amt, _ = _consolidated_receipt_amount(ext)
                     if rec_amt is not None:
-                        group_total += Decimal(rec_amt)
+                        group_total += rec_amt
 
                     items = sorted(ext.items, key=lambda r: r.position) if ext else []
                     if items:
@@ -1147,7 +1247,8 @@ def consolidated_category_report_pdf(
                             })
                             sl_no += 1
                     else:
-                        prod_name = _field_lookup(fields, "product_name", "description") or ("Pending OCR" if ext is None else receipt.original_filename)
+                        missing_label = _ocr_status_placeholder(receipt)
+                        prod_name = _field_lookup(fields, "product_name", "description") or (missing_label if ext is None else receipt.original_filename)
                         qty_val = _field_lookup(fields, "quantity") or "—"
                         unit_raw = _field_lookup(fields, "unit_price")
                         unit_p = _parse_decimal_amount(unit_raw)
@@ -1165,32 +1266,26 @@ def consolidated_category_report_pdf(
                         sl_no += 1
 
             else:
-                for sl_no, (receipt, ext, fields) in enumerate(docs, start=1):
+                for sl_no, (rec_amt, receipt, ext, fields) in enumerate(sorted_docs, start=1):
                     receipt_no = (
                         _field_lookup(fields, "receipt_number", "invoice_number", "receipt_code", "transaction_id")
                         or (ext.extracted_receipt_number if ext else None)
                         or "—"
                     )
-                    date_str = _field_lookup(fields, "receipt_date", "date", "transaction_date")
-                    if not date_str:
-                        dt = ext.extracted_date if ext and ext.extracted_date else receipt.upload_date
-                        date_str = dt.strftime("%d/%m/%Y") if dt else "—"
+                    date_str, _ = _receipt_date_display(fields, ext)
                     items = sorted(ext.items, key=lambda r: r.position) if ext else []
                     details = (
                         ", ".join(item.description for item in items if item.description)
                         or _field_lookup(fields, "product_name", "description", "additional_notes")
-                        or ("Pending OCR" if ext is None else receipt.original_filename)
+                        or (_ocr_status_placeholder(receipt) if ext is None else receipt.original_filename)
                     )
                     pay_method = (
                         _field_lookup(fields, "payment_method")
                         or (ext.extracted_payment_method if ext else None)
                         or "—"
                     )
-                    rec_amt = ext.extracted_amount if ext and ext.extracted_amount is not None else None
-                    if rec_amt is None and ext is not None:
-                        rec_amt, _ = _consolidated_receipt_amount(ext)
                     if rec_amt is not None:
-                        amt_dec = Decimal(rec_amt)
+                        amt_dec = rec_amt
                         group_total += amt_dec
                         amt_text = f"₹{amt_dec:,.2f}"
                     else:
@@ -1230,8 +1325,9 @@ def consolidated_category_report_pdf(
     output = render_html_to_pdf(
         "consolidated_report.html",
         {
-            "report_title": "Consolidated Receipt Report",
+            "report_title": (report_title or "").strip() or "Consolidated Receipt Report",
             "generated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+            "batch_id": batch_id,
             "total_receipts": len(documents),
             "warnings": warnings,
             "groups": rendered_groups,

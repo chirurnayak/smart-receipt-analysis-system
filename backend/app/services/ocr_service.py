@@ -10,6 +10,7 @@ import numpy as np
 import pytesseract
 from PIL import Image
 
+from .document_service import upright_pil_image
 from .extraction_service import DEFAULT_FIELDS, extract_configured_fields, legacy_field_map
 
 
@@ -41,14 +42,11 @@ def _read_image(path: Path) -> np.ndarray:
                 raise OCRProcessingError(
                     f"Image exceeds the maximum OCR size of {MAX_OCR_IMAGE_PIXELS:,} pixels"
                 )
+        return np.asarray(upright_pil_image(path))
     except OCRProcessingError:
         raise
     except (OSError, Image.DecompressionBombError) as exc:
         raise OCRProcessingError("The uploaded image is unreadable") from exc
-    image = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
-    if image is None:
-        raise OCRProcessingError("The uploaded image is unreadable")
-    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
 def preprocess_image(image: np.ndarray) -> np.ndarray:
@@ -578,3 +576,65 @@ def extract_receipt_text(path: Path) -> str:
 def extract_fields(text: str) -> dict[str, dict[str, str | None]]:
     fields = extract_configured_fields(text, DEFAULT_FIELDS)
     return legacy_field_map(fields)
+
+
+def extract_amount_box_value(path: Path) -> str | None:
+    """Detect rectangular amount boxes on upright receipt images and OCR handwritten digits."""
+    if path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"} or not path.is_file():
+        return None
+    try:
+        image = _read_image(path)
+    except OCRProcessingError:
+        return None
+
+    height, width = image.shape[:2]
+    if height < 80 or width < 80:
+        return None
+
+    _configure_tesseract()
+    lower_y = int(height * 0.55)
+    roi = image[lower_y:, :]
+    gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 40, 140)
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    candidates: list[np.ndarray] = []
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w < width * 0.14 or w > width * 0.65 or h < 24 or h > height * 0.25:
+            continue
+        aspect = w / max(1, h)
+        if 1.6 <= aspect <= 8.0:
+            pad_x = max(2, int(w * 0.04))
+            pad_y = max(2, int(h * 0.06))
+            crop = roi[max(0, y + pad_y):max(1, y + h - pad_y), max(0, x + pad_x):max(1, x + w - pad_x)]
+            if crop.size > 0:
+                candidates.append(crop)
+
+    if not candidates:
+        candidates.append(roi[:, : int(width * 0.52)])
+
+    import re
+    for crop in candidates:
+        upscaled = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        crop_gray = cv2.cvtColor(upscaled, cv2.COLOR_RGB2GRAY)
+        thresh = cv2.threshold(crop_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+        for psm in (7, 6):
+            try:
+                text = pytesseract.image_to_string(
+                    thresh,
+                    lang="eng",
+                    config=f"--psm {psm} -c tessedit_char_whitelist=0123456789.,/-",
+                )
+            except Exception:
+                continue
+            match = re.search(r"(\d[\d,]*(?:\.\d{1,2})?)", text)
+            if match:
+                raw_num = match.group(1).replace(",", "")
+                try:
+                    val = float(raw_num)
+                except ValueError:
+                    continue
+                if 1 <= val <= 1_000_000:
+                    return f"{val:.2f}"
+    return None
