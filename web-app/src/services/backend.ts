@@ -45,6 +45,7 @@ export interface CategoryFieldDefinition {
   key: string
   label: string
   data_type: 'text' | 'number' | 'currency' | 'date'
+  enabled: boolean
   required: boolean
   display_order: number
   extract_by_ocr: boolean

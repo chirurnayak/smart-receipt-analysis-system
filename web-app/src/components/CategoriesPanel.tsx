@@ -111,6 +111,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
         key,
         label,
         data_type: newFieldType,
+        enabled: true,
         required: newFieldRequired,
         display_order: current.length + 1,
         extract_by_ocr: true,
@@ -302,6 +303,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
                   <th>Field Name</th>
                   <th>Key</th>
                   <th>Type</th>
+                  <th>Enabled</th>
                   <th>Required</th>
                   <th>OCR</th>
                   <th>Editable</th>
@@ -332,6 +334,14 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
                         <option value="number">Number</option>
                         <option value="date">Date</option>
                       </select>
+                    </td>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={field.enabled !== false}
+                        onChange={event => updateFieldAt(index, { enabled: event.target.checked })}
+                        aria-label={`Enabled ${field.label}`}
+                      />
                     </td>
                     <td>
                       <input

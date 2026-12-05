@@ -1763,6 +1763,105 @@ input[type='checkbox'] {
   background: rgba(230, 57, 70, 0.05) !important;
 }
 
+.review-section-block {
+  margin-top: 16px;
+}
+
+.review-section-title {
+  margin: 0 0 8px;
+  color: #f5f5f5;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.review-fields-table {
+  width: 100%;
+  border-collapse: collapse;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #17171a;
+}
+
+.review-fields-table th,
+.review-fields-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  text-align: left;
+  vertical-align: middle;
+  font-size: 12px;
+}
+
+.review-fields-table th {
+  background: #202024;
+  color: #a1a1aa;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.review-fields-table tr:last-child td {
+  border-bottom: none;
+}
+
+.review-fields-table td:first-child {
+  width: 32%;
+  font-weight: 600;
+  color: #f5f5f5;
+}
+
+.review-fields-table td:last-child {
+  width: 110px;
+  white-space: nowrap;
+}
+
+.review-fields-table input {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  font: inherit;
+  color: #f5f5f5;
+  background: #141416;
+}
+
+.review-fields-table input:focus {
+  outline: none;
+  border-color: #ff6b70;
+  box-shadow: 0 0 0 2px rgba(230, 57, 70, 0.16);
+}
+
+.review-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.review-controls-bar .form-field {
+  margin: 0;
+  min-width: 190px;
+}
+
+.review-status-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.review-warning p {
+  margin: 4px 0;
+}
+
+.uncertain-field input {
+  border-color: #e6b45e !important;
+  background: #24201a !important;
+}
+
 .confidence-label {
   padding: 2px 7px;
   border-radius: 999px;

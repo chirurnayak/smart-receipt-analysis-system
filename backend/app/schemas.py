@@ -50,6 +50,7 @@ class CategoryFieldDefinition(BaseModel):
     key: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
     label: str = Field(min_length=1, max_length=100)
     data_type: Literal["text", "number", "currency", "date"] = "text"
+    enabled: bool = True
     required: bool = False
     display_order: int = Field(default=1, ge=0, le=500)
     extract_by_ocr: bool = True

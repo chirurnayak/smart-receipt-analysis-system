@@ -173,7 +173,7 @@ def default_fields_for_category(name: str) -> list[dict[str, Any]]:
         preset = DONATION_DEFAULT_FIELDS
     else:
         preset = CATEGORY_PRESETS.get(normalized, GENERAL_DEFAULT_FIELDS)
-    return [dict(field, synonyms=list(field.get("synonyms", []))) for field in preset]
+    return [dict(field, enabled=bool(field.get("enabled", True)), synonyms=list(field.get("synonyms", []))) for field in preset]
 
 
 def normalize_category_fields(raw_fields: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -185,6 +185,7 @@ def normalize_category_fields(raw_fields: list[dict[str, Any]] | None) -> list[d
             "key": str(field["key"]).strip(),
             "label": str(field["label"]).strip(),
             "data_type": field.get("data_type", "text"),
+            "enabled": bool(field.get("enabled", True)),
             "required": bool(field.get("required", False)),
             "display_order": int(field.get("display_order", idx)),
             "extract_by_ocr": bool(field.get("extract_by_ocr", True)),
