@@ -1,5 +1,22 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import {
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  FileDown,
+  FileText,
+  FolderOpen,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+} from 'lucide-react'
+import {
   assignReceiptCategory,
   generateGroupedBatchPdf,
   getErrorMessage,
@@ -13,8 +30,8 @@ import {
   type ExtractedField,
   type ExtractionTemplate,
   type OcrResult,
-  type ReceiptCategory,
   type ReceiptBatchSummary,
+  type ReceiptCategory,
   type ReceiptLineItem,
 } from '../services/backend'
 
@@ -513,12 +530,15 @@ function BulkUploadPanel({
     : 0
 
   return (
-    <section className="panel bulk-upload-panel">
+    <section className="panel bulk-upload-panel page-enter">
       <div className="section-heading">
         <div>
-          <h2>Upload Receipts</h2>
-          <p>Select multiple receipt images or PDFs, review them together, then process the complete batch into one consolidated report.</p>
+          <h2>Upload Receipts &amp; Run OCR</h2>
+          <p>Drop multiple receipt images or PDFs, assign a category or template, extract fields, and export a consolidated report.</p>
         </div>
+        {queue.length > 0 && (
+          <span className="period-tag tabular-nums">{queue.length} queued</span>
+        )}
       </div>
 
       <label
@@ -541,18 +561,20 @@ function BulkUploadPanel({
             event.target.value = ''
           }}
         />
-        <div className="upload-symbol">↑</div>
+        <div className="upload-symbol">
+          <UploadCloud size={26} />
+        </div>
         <h3>Drag and drop receipts here</h3>
-        <p>Or select multiple files from your device</p>
-        <span>Supported formats: JPG, JPEG, PNG, WEBP, PDF (max 10 MB each)</span>
+        <p>Click to select files or drop a batch directly onto this zone</p>
+        <span>Supported formats: JPG, JPEG, PNG, WEBP, PDF · Maximum 10 MB per file</span>
       </label>
 
       <div className="bulk-source-actions">
-        <button className="secondary-button" type="button" disabled={processing} onClick={() => fileInput.current?.click()}>
-          Browse files
+        <button className="primary-button" type="button" disabled={processing} onClick={() => fileInput.current?.click()}>
+          <FolderOpen size={15} /> Select Files
         </button>
         <button className="secondary-button" type="button" disabled={processing} onClick={() => cameraInput.current?.click()}>
-          Camera
+          <Camera size={15} /> Camera
         </button>
         <input
           ref={cameraInput}
@@ -611,6 +633,7 @@ function BulkUploadPanel({
           </select>
         </label>
       </div>
+
       {selectedCategoryId !== null && (() => {
         const selectedCategory = categories.find(c => c.id === selectedCategoryId)
         if (!selectedCategory) return null
@@ -627,41 +650,55 @@ function BulkUploadPanel({
           </div>
         )
       })()}
-      <p className="notice">
-        Camera access depends on your mobile browser and device permissions. If capture is unavailable or denied, use Browse files.
-      </p>
 
-      <label className="cloud-consent">
-        <input
-          type="checkbox"
-          checked={geminiOcrEnabled}
-          disabled={processing || preferenceSaving}
-          onChange={event => void onGeminiOcrPreferenceChange(event.target.checked)}
-        />
-        Enable automatic Gemini cloud OCR
-      </label>
-      <p className="notice">
-        When enabled, receipt documents are sent to Google's Gemini API for OCR. Turn this off to use local OCR engines.
-      </p>
-      {error && <div className="app-alert" role="alert">{error}</div>}
+      <div style={{ display: 'grid', gap: '8px', marginTop: '14px', padding: '14px', borderRadius: '12px', background: '#18181c', border: '1px solid rgba(255,255,255,0.07)' }}>
+        <label className="cloud-consent" style={{ margin: 0 }}>
+          <input
+            type="checkbox"
+            checked={geminiOcrEnabled}
+            disabled={processing || preferenceSaving}
+            onChange={event => void onGeminiOcrPreferenceChange(event.target.checked)}
+          />
+          <Sparkles size={15} color="#ff6b70" />
+          <span>Enable automatic Gemini cloud OCR</span>
+        </label>
+        <p className="notice" style={{ margin: 0 }}>
+          When enabled, receipt documents are sent to Google&apos;s Gemini API for structured extraction. Turn this off to use local OCR engines. Camera capture depends on device permissions.
+        </p>
+      </div>
+
+      {error && <div className="app-alert" role="alert" style={{ marginTop: '14px' }}>{error}</div>}
 
       {queue.length > 0 && (
         <>
           <div className="batch-progress" role="status" aria-live="polite">
-            <strong>{stage >= 0 ? PROCESSING_STAGES[stage] : 'Batch ready'}</strong>
-            {reportAvailable && <span>Consolidated report is ready to download.</span>}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <strong style={{ color: '#f5f5f5', fontSize: '13px' }}>
+                {stage >= 0 ? PROCESSING_STAGES[stage] : 'Batch ready for processing'}
+              </strong>
+              {reportAvailable && (
+                <span className="status-badge verified">
+                  <span />Consolidated report ready
+                </span>
+              )}
+            </div>
             <ol>
               {PROCESSING_STAGES.map((label, index) => (
                 <li key={label} aria-current={index === stage ? 'step' : undefined}>
-                  {index < stage ? '✓ ' : ''}{label}
+                  {index < stage && <Check size={11} style={{ display: 'inline', marginRight: '4px' }} />}
+                  {label}
                 </li>
               ))}
             </ol>
           </div>
+
           <div className="batch-progress">
-            <span>{overallProgress}% overall · {completed} successful · {failed} failed · {queue.length - completed - failed} pending</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <span className="tabular-nums">{overallProgress}% overall · {completed} successful · {failed} failed · {queue.length - completed - failed} pending</span>
+            </div>
             <progress value={overallProgress} max="100">{overallProgress}%</progress>
           </div>
+
           <ul className="upload-queue">
             {queue.map(item => {
               const merchant = findFieldValue(item.fields, 'merchant_name', 'payer_name')
@@ -674,11 +711,18 @@ function BulkUploadPanel({
                       ? <object className="pdf-preview" data={item.previewUrl} type="application/pdf" aria-label={`Preview of ${item.file.name}`}>PDF</object>
                       : item.previewUrl
                         ? <img src={item.previewUrl} alt={`Preview of ${item.file.name}`} />
-                        : <div className="file-preview-icon">{item.file.name.toLowerCase().endsWith('.pdf') ? 'PDF' : 'FILE'}</div>}
+                        : (
+                          <div className="file-preview-icon">
+                            <FileText size={20} />
+                          </div>
+                        )}
                     <div className="upload-file-details">
                       <strong title={item.file.name}>{item.file.name}</strong>
-                      <span>
-                        {item.file.size ? `${(item.file.size / 1024).toFixed(1)} KB` : 'Saved file'} · {item.status}
+                      <span className="tabular-nums">
+                        {item.file.size ? `${(item.file.size / 1024).toFixed(1)} KB` : 'Saved file'} ·{' '}
+                        <span className={`status-badge ${item.status === 'completed' ? 'verified' : item.status === 'failed' ? 'failed' : 'pending'}`} style={{ padding: '2px 7px', fontSize: '10px' }}>
+                          <span />{item.status}
+                        </span>
                         {merchant ? ` · ${merchant}` : ''}
                         {receiptDate ? ` · ${receiptDate}` : ''}
                         {total ? ` · Total: ${total}` : ''}
@@ -690,6 +734,7 @@ function BulkUploadPanel({
                     </div>
                     {item.receiptId !== null && (
                       <select
+                        className="filter-input"
                         aria-label={`Category for ${item.file.name}`}
                         value={item.categoryId ?? ''}
                         onChange={event => void handleCategoryChange(item, event.target.value)}
@@ -700,49 +745,52 @@ function BulkUploadPanel({
                         ))}
                       </select>
                     )}
-                    {(item.status === 'completed' || (item.result && item.fields.length > 0)) && (
-                      <button className="text-button" type="button" onClick={() => toggleExpanded(item.id)}>
-                        {item.expanded ? 'Hide Fields' : 'Edit Fields'}
-                      </button>
-                    )}
-                    {item.status === 'completed' && item.receiptId !== null && (
-                      <button className="text-button" type="button" onClick={() => onReviewReceipt(item.receiptId!)}>
-                        Full Review
-                      </button>
-                    )}
-                    {item.status === 'failed' && (
-                      <button className="text-button" type="button" disabled={processing} onClick={() => void processQueue([item])}>
-                        Retry
-                      </button>
-                    )}
-                    {item.receiptId === null && item.status !== 'processing' && (
-                      <button className="text-button danger-text" type="button" onClick={() => removeFile(item.id)}>
-                        Remove
-                      </button>
-                    )}
+                    <div className="row-actions">
+                      {(item.status === 'completed' || (item.result && item.fields.length > 0)) && (
+                        <button className="secondary-button" style={{ padding: '6px 10px', fontSize: '11.5px' }} type="button" onClick={() => toggleExpanded(item.id)}>
+                          {item.expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          {item.expanded ? 'Hide Fields' : 'Edit Fields'}
+                        </button>
+                      )}
+                      {item.status === 'completed' && item.receiptId !== null && (
+                        <button className="text-button" type="button" onClick={() => onReviewReceipt(item.receiptId!)}>
+                          <ExternalLink size={13} /> Full Review
+                        </button>
+                      )}
+                      {item.status === 'failed' && (
+                        <button className="text-button" type="button" disabled={processing} onClick={() => void processQueue([item])}>
+                          <RotateCcw size={13} /> Retry
+                        </button>
+                      )}
+                      {item.receiptId === null && item.status !== 'processing' && (
+                        <button className="text-button danger-text" type="button" onClick={() => removeFile(item.id)}>
+                          <Trash2 size={13} /> Remove
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {item.expanded && (
                     <div className="batch-inline-editor">
                       {item.result?.warnings && item.result.warnings.length > 0 && (
-                        <div className="notice">{item.result.warnings.join(' ')}</div>
+                        <div className="review-warning">{item.result.warnings.join(' ')}</div>
                       )}
                       {EXTRACTION_SECTIONS.map(section => {
                         const indexedFields = item.fields
                           .map((field, index) => ({ field, index }))
                           .filter(({ field }) => (field.section || inferFieldSection(field.key, field.label)) === section.key)
                         return (
-                          <div key={section.key} className="extraction-section">
+                          <div key={section.key} className="extraction-section" style={{ marginTop: 0 }}>
                             <div className="section-heading">
                               <h4>{section.title}</h4>
                               <button className="text-button" type="button" onClick={() => addCustomField(item.id, section.key)}>
-                                + Add field
+                                <Plus size={13} /> Add field
                               </button>
                             </div>
                             {indexedFields.length > 0 && (
                               <div className="review-fields">
                                 {indexedFields.map(({ field, index }) => (
-                                  <label key={`${field.key}-${index}`} className={`form-field ${field.confidence === 'review' ? 'uncertain-field' : ''}`}>
+                                  <label key={`${field.key}-${index}`} className={`form-field ${field.confidence === 'review' ? 'uncertain-field' : field.confidence === 'not_found' ? 'missing-field' : ''}`}>
                                     <span>{field.label}</span>
                                     <input
                                       type="text"
@@ -758,14 +806,14 @@ function BulkUploadPanel({
                         )
                       })}
 
-                      <div className="extraction-section">
+                      <div className="extraction-section" style={{ marginTop: 0 }}>
                         <div className="section-heading">
                           <h4>Product / Item Details</h4>
                           <button className="text-button" type="button" onClick={() => addQueueItemRow(item.id)}>
-                            + Add item
+                            <Plus size={13} /> Add item
                           </button>
                         </div>
-                        <div className="table-wrapper">
+                        <div className="table-wrapper" style={{ marginTop: '10px' }}>
                           <table className="line-items-table">
                             <thead>
                               <tr>
@@ -817,14 +865,14 @@ function BulkUploadPanel({
                                   </td>
                                   <td>
                                     <button className="text-button danger-text" type="button" onClick={() => removeQueueItemRow(item.id, idx)}>
-                                      Remove
+                                      <Trash2 size={13} /> Remove
                                     </button>
                                   </td>
                                 </tr>
                               ))}
                               {item.items.length === 0 && (
                                 <tr>
-                                  <td colSpan={6}>No line items extracted.</td>
+                                  <td colSpan={6} className="empty-state">No line items extracted.</td>
                                 </tr>
                               )}
                             </tbody>
@@ -839,7 +887,7 @@ function BulkUploadPanel({
                           disabled={item.saving}
                           onClick={() => void saveItemExtraction(item)}
                         >
-                          {item.saving ? 'Saving…' : item.dirty ? 'Save Changes' : 'Saved'}
+                          <Save size={14} /> {item.saving ? 'Saving…' : item.dirty ? 'Save Changes' : 'Saved'}
                         </button>
                       </div>
                     </div>
@@ -865,7 +913,7 @@ function BulkUploadPanel({
                 setStage(-1)
               }}
             >
-              Start new batch
+              <RotateCcw size={14} /> Start new batch
             </button>
             <button
               className="primary-button"
@@ -873,7 +921,7 @@ function BulkUploadPanel({
               disabled={processing || !queue.some(item => item.status === 'pending' || item.status === 'failed')}
               onClick={() => void processQueue()}
             >
-              {processing ? 'Processing…' : 'Process All'}
+              <Play size={14} /> {processing ? 'Processing…' : 'Process All'}
             </button>
           </div>
 
@@ -886,7 +934,7 @@ function BulkUploadPanel({
                 value={batchTitle}
                 onChange={event => setBatchTitle(event.target.value)}
               />
-              <label className="cloud-consent">
+              <label className="cloud-consent" style={{ margin: 0 }}>
                 <input
                   type="checkbox"
                   checked={includeRawText}
@@ -900,7 +948,7 @@ function BulkUploadPanel({
                 disabled={processing || exportingPdf}
                 onClick={() => void handleExportConsolidatedPdf()}
               >
-                {exportingPdf ? 'Generating PDF…' : `DOWNLOAD CONSOLIDATED PDF (${uploadedCount})`}
+                <FileDown size={15} /> {exportingPdf ? 'Generating PDF…' : `DOWNLOAD CONSOLIDATED PDF (${uploadedCount})`}
               </button>
             </div>
           )}

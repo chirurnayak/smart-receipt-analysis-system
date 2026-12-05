@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { ArrowDown, ArrowUp, Edit3, Plus, Save, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
 import {
   createCategory,
   deleteCategory,
@@ -15,7 +16,7 @@ interface CategoriesPanelProps {
   onChanged: () => void
 }
 
-const EMPTY_CATEGORY = { name: '', description: '', color: '#2859e8' }
+const EMPTY_CATEGORY = { name: '', description: '', color: '#e63946' }
 
 function toFieldKey(label: string, existingKeys: Set<string>): string {
   const base = label
@@ -188,14 +189,15 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
   const configuringCategory = categories.find(c => c.id === configuringCategoryId) || null
 
   return (
-    <section className="panel categories-panel">
+    <section className="panel categories-panel page-enter">
       <div className="section-heading">
         <div>
           <h2>Receipt Categories &amp; Field Configurations</h2>
           <p>Create categories (such as Temple, Shopping, Restaurant) and configure their OCR &amp; review fields before uploading receipts.</p>
         </div>
+        <span className="period-tag tabular-nums">{categories.length} configured</span>
       </div>
-      {error && <div className="app-alert" role="alert">{error}</div>}
+      {error && <div className="app-alert" role="alert" style={{ marginTop: '14px' }}>{error}</div>}
       <form className="category-form" onSubmit={event => void saveCategory(event)}>
         <label>
           Category name
@@ -213,7 +215,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
             maxLength={500}
             value={form.description}
             onChange={event => setForm(current => ({ ...current, description: event.target.value }))}
-            placeholder="Optional"
+            placeholder="Optional description"
           />
         </label>
         <label className="category-color-label">
@@ -226,11 +228,12 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
           />
         </label>
         <button className="primary-button" type="submit" disabled={busy}>
-          {busy ? 'Saving…' : editingId === null ? '＋ Add category' : 'Save changes'}
+          {editingId === null ? <Plus size={15} /> : <Save size={15} />}
+          {busy ? 'Saving…' : editingId === null ? 'Add category' : 'Save changes'}
         </button>
         {editingId !== null && (
           <button className="secondary-button" type="button" disabled={busy} onClick={cancelEditing}>
-            Cancel
+            <X size={14} /> Cancel
           </button>
         )}
       </form>
@@ -243,15 +246,17 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
               <strong>{category.name}</strong>
               <p>{category.description || 'No description'} · {(category.fields || []).length} configured field(s)</p>
             </div>
-            <button className="text-button" type="button" disabled={busy} onClick={() => openFieldConfigurator(category)}>
-              Configure Fields
-            </button>
-            <button className="text-button" type="button" disabled={busy} onClick={() => startEditing(category)}>
-              Rename / Edit
-            </button>
-            <button className="text-button danger-text" type="button" disabled={busy} onClick={() => void removeCategory(category)}>
-              Delete
-            </button>
+            <div className="row-actions">
+              <button className="secondary-button" style={{ padding: '7px 11px', fontSize: '11.5px' }} type="button" disabled={busy} onClick={() => openFieldConfigurator(category)}>
+                <SlidersHorizontal size={13} /> Configure Fields
+              </button>
+              <button className="text-button" type="button" disabled={busy} onClick={() => startEditing(category)}>
+                <Edit3 size={13} /> Edit
+              </button>
+              <button className="text-button danger-text" type="button" disabled={busy} onClick={() => void removeCategory(category)}>
+                <Trash2 size={13} /> Delete
+              </button>
+            </div>
           </article>
         ))}
         {categories.length === 0 && <div className="empty-state">No categories yet. Add one above (e.g. Temple, Shopping, Restaurant).</div>}
@@ -264,14 +269,14 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
               <h3>Configure Fields for &ldquo;{configuringCategory.name}&rdquo;</h3>
               <p>Changes apply to OCR extraction and review forms for receipts in this category.</p>
             </div>
-            <div className="upload-actions">
+            <div className="row-actions">
               <button
                 className="secondary-button"
                 type="button"
                 disabled={busy}
                 onClick={() => void loadPreset(configuringCategory.name)}
               >
-                Load Default Preset
+                <Sparkles size={14} /> Load Default Preset
               </button>
               <button
                 className="secondary-button"
@@ -282,12 +287,12 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
                   setFieldDrafts([])
                 }}
               >
-                Close
+                <X size={14} /> Close
               </button>
             </div>
           </div>
 
-          {fieldNotice && <p className="saved-text">{fieldNotice}</p>}
+          {fieldNotice && <p className="saved-text" style={{ margin: 0, fontSize: '12px' }}>{fieldNotice}</p>}
 
           <div className="table-wrapper">
             <table className="line-items-table">
@@ -306,7 +311,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
               <tbody>
                 {fieldDrafts.map((field, index) => (
                   <tr key={`${field.key}-${index}`}>
-                    <td>{index + 1}</td>
+                    <td className="tabular-nums">{index + 1}</td>
                     <td>
                       <input
                         type="text"
@@ -314,7 +319,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
                         onChange={event => updateFieldAt(index, { label: event.target.value })}
                       />
                     </td>
-                    <td><code>{field.key}</code></td>
+                    <td><code style={{ color: '#ff6b70', fontSize: '11.5px' }}>{field.key}</code></td>
                     <td>
                       <select
                         value={field.data_type}
@@ -353,15 +358,21 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
                       />
                     </td>
                     <td className="row-actions">
-                      <button className="text-button" type="button" disabled={index === 0} onClick={() => moveField(index, -1)}>↑</button>
-                      <button className="text-button" type="button" disabled={index === fieldDrafts.length - 1} onClick={() => moveField(index, 1)}>↓</button>
-                      <button className="text-button danger-text" type="button" onClick={() => removeFieldAt(index)}>Remove</button>
+                      <button className="text-button" type="button" disabled={index === 0} onClick={() => moveField(index, -1)} aria-label="Move field up">
+                        <ArrowUp size={13} />
+                      </button>
+                      <button className="text-button" type="button" disabled={index === fieldDrafts.length - 1} onClick={() => moveField(index, 1)} aria-label="Move field down">
+                        <ArrowDown size={13} />
+                      </button>
+                      <button className="text-button danger-text" type="button" onClick={() => removeFieldAt(index)}>
+                        <Trash2 size={13} /> Remove
+                      </button>
                     </td>
                   </tr>
                 ))}
                 {fieldDrafts.length === 0 && (
                   <tr>
-                    <td colSpan={8}>No fields configured yet. Add fields below or load a preset.</td>
+                    <td colSpan={8} className="empty-state">No fields configured yet. Add fields below or load a preset.</td>
                   </tr>
                 )}
               </tbody>
@@ -377,6 +388,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
               onChange={event => setNewFieldLabel(event.target.value)}
             />
             <select
+              className="filter-input"
               value={newFieldType}
               onChange={event => setNewFieldType(event.target.value as CategoryFieldDefinition['data_type'])}
             >
@@ -385,7 +397,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
               <option value="number">Number</option>
               <option value="date">Date</option>
             </select>
-            <label className="cloud-consent">
+            <label className="cloud-consent" style={{ margin: 0 }}>
               <input
                 type="checkbox"
                 checked={newFieldRequired}
@@ -394,10 +406,10 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
               Required
             </label>
             <button className="secondary-button" type="button" onClick={addField}>
-              + Add Field
+              <Plus size={14} /> Add Field
             </button>
             <button className="primary-button" type="button" disabled={busy} onClick={() => void saveFieldConfiguration()}>
-              {busy ? 'Saving…' : 'Save Field Configuration'}
+              <Save size={14} /> {busy ? 'Saving…' : 'Save Field Configuration'}
             </button>
           </div>
         </div>

@@ -1,6 +1,25 @@
 import axios from 'axios'
 import { useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Save,
+  ScanSearch,
+  SlidersHorizontal,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
+import {
   createExtractionTemplate,
   deleteExtractionTemplate,
   downloadReceipt,
@@ -66,11 +85,14 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
   const [templateName, setTemplateName] = useState('')
   const [documentType, setDocumentType] = useState('receipt')
   const [templateFields, setTemplateFields] = useState<ExtractionFieldDefinition[]>([])
+  const [showTemplateEditor, setShowTemplateEditor] = useState(false)
   const [fields, setFields] = useState<ExtractedField[]>([])
   const [items, setItems] = useState<ReceiptLineItem[]>([])
   const [result, setResult] = useState<OcrResult | null>(null)
   const [language, setLanguage] = useState<OcrLanguage>('eng+kan')
   const [previewUrl, setPreviewUrl] = useState('')
+  const [zoom, setZoom] = useState(1)
+  const [rotation, setRotation] = useState(0)
   const [includeRawText, setIncludeRawText] = useState(false)
   const [templateLoading, setTemplateLoading] = useState(false)
   const [working, setWorking] = useState('')
@@ -80,6 +102,8 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
     () => receipts.find(receipt => receipt.id === receiptId) || null,
     [receiptId, receipts],
   )
+
+  const isPdf = Boolean(selectedReceipt?.original_filename.toLowerCase().endsWith('.pdf'))
 
   useEffect(() => {
     const timeout = window.setTimeout(() => {
@@ -159,6 +183,12 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
 
   function chooseReceipt(value: string) {
     const nextId = value ? Number(value) : null
+    setZoom(1)
+    setRotation(0)
+    setPreviewUrl('')
+    setResult(null)
+    setFields([])
+    setItems([])
     setReceiptId(nextId)
     onReceiptSelected(nextId)
   }
@@ -212,6 +242,7 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
       setResult(data)
       setFields(data.fields)
       setItems(data.items)
+      onSaved()
     } catch (requestError) {
       setError(getErrorMessage(requestError, 'OCR processing failed.'))
     } finally {
@@ -401,22 +432,38 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
     }
   }
 
+  const uncertainCount = fields.filter(f => f.confidence === 'review').length
+  const missingCount = fields.filter(f => f.confidence === 'not_found').length
+  const highCount = fields.filter(f => f.confidence === 'high' || f.confidence === 'manual').length
+
   return (
-    <div className="receipt-workspace">
+    <div className="receipt-workspace page-enter">
       <section className="panel">
         <div className="section-heading">
           <div>
-            <h2>Document and extraction fields</h2>
-            <p>Templates and uploaded documents are private to your account.</p>
+            <h2>Document &amp; Extraction Template</h2>
+            <p>Select a receipt to inspect side-by-side and configure extraction templates.</p>
           </div>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => setShowTemplateEditor(v => !v)}
+          >
+            <SlidersHorizontal size={14} />
+            {showTemplateEditor ? 'Hide Template Editor' : 'Customize Fields'}
+            {showTemplateEditor ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
         </div>
-        <div className="receipt-workspace-toolbar">
+
+        <div className="receipt-workspace-toolbar" style={{ marginTop: '12px' }}>
           <label className="form-field">
             <span>Document</span>
             <select value={receiptId ?? ''} onChange={event => chooseReceipt(event.target.value)}>
               <option value="">Select a document</option>
               {receipts.map(receipt => (
-                <option key={receipt.id} value={receipt.id}>{receipt.original_filename}</option>
+                <option key={receipt.id} value={receipt.id}>
+                  {receipt.original_filename} ({receipt.processing_status})
+                </option>
               ))}
             </select>
           </label>
@@ -430,128 +477,212 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
           </label>
         </div>
 
-        <div className="template-editor">
-          <div className="section-heading">
-            <div>
-              <h3>Customize extraction fields</h3>
-              <p>Enable fields to extract, change their labels, or add your own.</p>
+        {showTemplateEditor && (
+          <div className="template-editor">
+            <div className="section-heading">
+              <div>
+                <h3>Customize extraction fields</h3>
+                <p>Enable fields to extract, change their labels, or add your own.</p>
+              </div>
+            </div>
+            <div className="receipt-workspace-toolbar" style={{ marginTop: '10px' }}>
+              <label className="form-field">
+                <span>Template name</span>
+                <input value={templateName} maxLength={100} onChange={event => setTemplateName(event.target.value)} />
+              </label>
+              <label className="form-field">
+                <span>Document type</span>
+                <input value={documentType} maxLength={80} onChange={event => setDocumentType(event.target.value)} />
+              </label>
+            </div>
+            <div className="template-fields">
+              {templateFields.map((field, index) => (
+                <div className="template-field-row" key={field.key}>
+                  <label className="template-field-enabled">
+                    <input
+                      type="checkbox"
+                      checked={field.enabled}
+                      onChange={event => editTemplateField(index, { enabled: event.target.checked })}
+                      aria-label={`Extract ${field.label}`}
+                    />
+                  </label>
+                  <input
+                    aria-label={`Field name ${field.label}`}
+                    value={field.label}
+                    maxLength={100}
+                    onChange={event => editTemplateField(index, { label: event.target.value })}
+                  />
+                  <select
+                    aria-label={`Field type ${field.label}`}
+                    value={field.data_type}
+                    onChange={event => editTemplateField(index, {
+                      data_type: event.target.value as ExtractionFieldDefinition['data_type'],
+                    })}
+                  >
+                    <option value="text">Text</option>
+                    <option value="number">Number</option>
+                    <option value="currency">Currency</option>
+                    <option value="date">Date</option>
+                  </select>
+                  <button
+                    className="text-button danger-text"
+                    type="button"
+                    onClick={() => setTemplateFields(current => current.filter((_, fieldIndex) => fieldIndex !== index))}
+                    aria-label={`Delete ${field.label}`}
+                  >
+                    <Trash2 size={13} /> Remove
+                  </button>
+                  <div className="template-field-meta">
+                    <input
+                      aria-label={`Description for ${field.label}`}
+                      value={field.description}
+                      maxLength={500}
+                      placeholder="Field description"
+                      onChange={event => editTemplateField(index, { description: event.target.value })}
+                    />
+                    <input
+                      aria-label={`Synonyms for ${field.label}`}
+                      value={field.synonyms.join(', ')}
+                      placeholder="Synonyms, comma separated"
+                      onChange={event => editTemplateField(index, {
+                        synonyms: event.target.value.split(',').map(value => value.trim()).filter(Boolean),
+                      })}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="row-actions template-actions">
+              <button className="secondary-button" type="button" onClick={addTemplateField}>
+                <Plus size={14} /> Add field
+              </button>
+              <button className="secondary-button" type="button" onClick={createTemplate} disabled={templateLoading || templateFields.length === 0}>
+                New template
+              </button>
+              <button className="secondary-button danger-text" type="button" onClick={removeTemplate} disabled={templateLoading || templates.length <= 1}>
+                Delete template
+              </button>
+              <button className="primary-button" type="button" onClick={saveTemplate} disabled={templateLoading || !templateName.trim()}>
+                <Save size={14} /> {templateLoading ? 'Saving…' : 'Save field preferences'}
+              </button>
             </div>
           </div>
-          <div className="receipt-workspace-toolbar">
-            <label className="form-field">
-              <span>Template name</span>
-              <input value={templateName} maxLength={100} onChange={event => setTemplateName(event.target.value)} />
-            </label>
-            <label className="form-field">
-              <span>Document type</span>
-              <input value={documentType} maxLength={80} onChange={event => setDocumentType(event.target.value)} />
-            </label>
-          </div>
-          <div className="template-fields">
-            {templateFields.map((field, index) => (
-              <div className="template-field-row" key={field.key}>
-                <label className="template-field-enabled">
-                  <input
-                    type="checkbox"
-                    checked={field.enabled}
-                    onChange={event => editTemplateField(index, { enabled: event.target.checked })}
-                    aria-label={`Extract ${field.label}`}
-                  />
-                </label>
-                <input
-                  aria-label={`Field name ${field.label}`}
-                  value={field.label}
-                  maxLength={100}
-                  onChange={event => editTemplateField(index, { label: event.target.value })}
-                />
-                <select
-                  aria-label={`Field type ${field.label}`}
-                  value={field.data_type}
-                  onChange={event => editTemplateField(index, {
-                    data_type: event.target.value as ExtractionFieldDefinition['data_type'],
-                  })}
-                >
-                  <option value="text">Text</option>
-                  <option value="number">Number</option>
-                  <option value="currency">Currency</option>
-                  <option value="date">Date</option>
-                </select>
-                <button
-                  className="text-button danger-text"
-                  type="button"
-                  onClick={() => setTemplateFields(current => current.filter((_, fieldIndex) => fieldIndex !== index))}
-                  aria-label={`Delete ${field.label}`}
-                >
-                  Remove
-                </button>
-                <div className="template-field-meta">
-                  <input
-                    aria-label={`Description for ${field.label}`}
-                    value={field.description}
-                    maxLength={500}
-                    placeholder="Field description"
-                    onChange={event => editTemplateField(index, { description: event.target.value })}
-                  />
-                  <input
-                    aria-label={`Synonyms for ${field.label}`}
-                    value={field.synonyms.join(', ')}
-                    placeholder="Synonyms, comma separated"
-                    onChange={event => editTemplateField(index, {
-                      synonyms: event.target.value.split(',').map(value => value.trim()).filter(Boolean),
-                    })}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="row-actions template-actions">
-            <button className="secondary-button" type="button" onClick={addTemplateField}>＋ Add field</button>
-            <button className="secondary-button" type="button" onClick={createTemplate} disabled={templateLoading || templateFields.length === 0}>
-              New template
-            </button>
-            <button className="secondary-button danger-text" type="button" onClick={removeTemplate} disabled={templateLoading || templates.length <= 1}>
-              Delete template
-            </button>
-            <button className="primary-button" type="button" onClick={saveTemplate} disabled={templateLoading || !templateName.trim()}>
-              {templateLoading ? 'Saving…' : 'Save field preferences'}
-            </button>
-          </div>
-        </div>
+        )}
       </section>
 
       {error && <div className="app-alert" role="alert">{error}</div>}
 
       {selectedReceipt && (
         <section className="receipt-review-grid">
+          {/* LEFT: Original Receipt Preview & Document Info */}
           <div className="panel receipt-preview">
             <div className="section-heading">
-              <div>
-                <h2>Original document</h2>
-                <p>{selectedReceipt.original_filename}</p>
+              <div style={{ minWidth: 0 }}>
+                <h2>Original Receipt Preview</h2>
+                <p style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {selectedReceipt.original_filename}
+                </p>
               </div>
-              <button className="text-button" type="button" onClick={downloadOriginal} disabled={working !== ''}>
-                Download original
+              <button className="secondary-button" type="button" onClick={downloadOriginal} disabled={working !== ''}>
+                <Download size={14} /> Download Original
               </button>
             </div>
-            {previewUrl && selectedReceipt.original_filename.toLowerCase().endsWith('.pdf')
-              ? <iframe title="Receipt preview" src={previewUrl} />
-              : previewUrl
-                ? <img src={previewUrl} alt={`Preview of ${selectedReceipt.original_filename}`} />
-                : <div className="empty-state">Loading document preview…</div>}
+
+            <div className="doc-meta-strip">
+              <span className="doc-meta-chip">
+                <FileText size={13} color="#ff6b70" />
+                {isPdf ? 'PDF Document' : 'Image Receipt'}
+              </span>
+              <span className="doc-meta-chip">
+                <Calendar size={13} color="#a1a1aa" />
+                {new Date(selectedReceipt.upload_date).toLocaleDateString('en-IN')}
+              </span>
+              <span className="doc-meta-chip">
+                Category: <strong style={{ color: '#f5f5f5' }}>{selectedReceipt.category_name || 'Uncategorized'}</strong>
+              </span>
+            </div>
+
+            {!isPdf && previewUrl && (
+              <div className="preview-controls-bar">
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    style={{ padding: '6px 10px', fontSize: '11.5px' }}
+                    onClick={() => setZoom(z => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                    aria-label="Zoom out"
+                  >
+                    <ZoomOut size={13} />
+                  </button>
+                  <span className="tabular-nums" style={{ fontSize: '12px', fontWeight: 600, minWidth: '46px', textAlign: 'center', color: '#f5f5f5' }}>
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    style={{ padding: '6px 10px', fontSize: '11.5px' }}
+                    onClick={() => setZoom(z => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
+                    aria-label="Zoom in"
+                  >
+                    <ZoomIn size={13} />
+                  </button>
+                </div>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    style={{ padding: '6px 10px', fontSize: '11.5px' }}
+                    onClick={() => setRotation(r => (r + 90) % 360)}
+                  >
+                    <RotateCw size={13} /> Rotate
+                  </button>
+                  {(zoom !== 1 || rotation !== 0) && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => {
+                        setZoom(1)
+                        setRotation(0)
+                      }}
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="preview-viewport">
+              {previewUrl && isPdf ? (
+                <iframe title="Receipt preview" src={previewUrl} />
+              ) : previewUrl ? (
+                <img
+                  src={previewUrl}
+                  alt={`Preview of ${selectedReceipt.original_filename}`}
+                  style={{
+                    transform: `scale(${zoom}) rotate(${rotation}deg)`,
+                  }}
+                />
+              ) : (
+                <div className="empty-state">Loading document preview…</div>
+              )}
+            </div>
           </div>
 
+          {/* RIGHT: Extracted OCR Information */}
           <div className="panel extraction-panel">
             <div className="section-heading">
               <div>
-                <h2>OCR review</h2>
-                <p>Review every suggested value before saving.</p>
+                <h2>Extracted OCR Information</h2>
+                <p>Verify merchant, transaction, amount, date, and payment details before saving.</p>
               </div>
               <span className={`status-badge ${result?.saved ? 'verified' : 'pending'}`}>
                 <span />{result?.saved ? 'Saved' : 'Needs review'}
               </span>
             </div>
-            <div className="receipt-workspace-toolbar">
-              <label className="form-field">
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', gap: '12px', marginTop: '14px' }}>
+              <label className="form-field" style={{ margin: 0, flex: '1 1 200px' }}>
                 <span>OCR language</span>
                 <select value={language} onChange={event => setLanguage(event.target.value as OcrLanguage)}>
                   <option value="eng+kan">English + Kannada</option>
@@ -559,17 +690,68 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                   <option value="kan">Kannada</option>
                 </select>
               </label>
+              <button className="primary-button" type="button" onClick={runOcr} disabled={working !== '' || templateId === null}>
+                <RefreshCw size={14} /> {working === 'ocr' ? 'Processing…' : result ? 'Re-extract OCR' : 'Run OCR Extraction'}
+              </button>
             </div>
-            <button className="primary-button" type="button" onClick={runOcr} disabled={working !== '' || templateId === null}>
-              {working === 'ocr' ? 'Processing…' : 'Run OCR / re-extract'}
-            </button>
-            {result?.warnings.map((warning, index) => (
-              <p className="review-warning" role="status" key={`${warning}-${index}`}>{warning}</p>
-            ))}
 
             {result && (
               <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '14px' }}>
+                  <span className="status-badge verified">
+                    <CheckCircle2 size={12} /> {highCount} Verified / High
+                  </span>
+                  {uncertainCount > 0 && (
+                    <span className="status-badge pending">
+                      <AlertTriangle size={12} /> {uncertainCount} Low Confidence
+                    </span>
+                  )}
+                  {missingCount > 0 && (
+                    <span className="status-badge failed">
+                      <AlertTriangle size={12} /> {missingCount} Missing
+                    </span>
+                  )}
+                  {result.engine && (
+                    <span className="period-tag">Engine: {result.engine}</span>
+                  )}
+                </div>
+
+                {result.warnings.map((warning, index) => (
+                  <p className="review-warning" role="status" key={`${warning}-${index}`}>{warning}</p>
+                ))}
+
                 {result.message && <p className="notice">{result.message}</p>}
+
+                {/* Core Key Transaction Highlights (if present in extracted fields) */}
+                {(result.payer_name.value || result.amount.value || result.transaction_date.value || result.payment_method.value || result.transaction_id.value) && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '10px', marginTop: '14px' }}>
+                    <div style={{ padding: '10px 12px', borderRadius: '10px', background: '#18181b', border: '1px solid rgba(255,255,255,0.07)' }}>
+                      <div style={{ fontSize: '10.5px', color: '#a1a1aa' }}>Merchant / Payer</div>
+                      <div style={{ fontSize: '13px', fontWeight: 700, color: '#f5f5f5', marginTop: '3px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {result.payer_name.value || '—'}
+                      </div>
+                    </div>
+                    <div style={{ padding: '10px 12px', borderRadius: '10px', background: 'rgba(230, 57, 70, 0.08)', border: '1px solid rgba(230, 57, 70, 0.25)' }}>
+                      <div style={{ fontSize: '10.5px', color: '#ff6b70' }}>Amount</div>
+                      <div className="tabular-nums" style={{ fontSize: '14px', fontWeight: 800, color: '#ffffff', marginTop: '3px' }}>
+                        {result.amount.value || '—'}
+                      </div>
+                    </div>
+                    <div style={{ padding: '10px 12px', borderRadius: '10px', background: '#18181b', border: '1px solid rgba(255,255,255,0.07)' }}>
+                      <div style={{ fontSize: '10.5px', color: '#a1a1aa' }}>Date</div>
+                      <div className="tabular-nums" style={{ fontSize: '13px', fontWeight: 700, color: '#f5f5f5', marginTop: '3px' }}>
+                        {result.transaction_date.value || '—'}
+                      </div>
+                    </div>
+                    <div style={{ padding: '10px 12px', borderRadius: '10px', background: '#18181b', border: '1px solid rgba(255,255,255,0.07)' }}>
+                      <div style={{ fontSize: '10.5px', color: '#a1a1aa' }}>Payment / Txn ID</div>
+                      <div style={{ fontSize: '12.5px', fontWeight: 600, color: '#f5f5f5', marginTop: '3px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {[result.payment_method.value, result.transaction_id.value].filter(Boolean).join(' · ') || '—'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {EXTRACTION_SECTIONS.map(section => {
                   const sectionFields = fields.filter(
                     field => (field.section || inferFieldSection(field.key, field.label)) === section.key,
@@ -586,16 +768,21 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                           type="button"
                           onClick={() => addCustomSectionField(section.key)}
                         >
-                          ＋ Add field
+                          <Plus size={13} /> Add field
                         </button>
                       </div>
                       <div className="review-fields">
                         {sectionFields.map(field => {
                           const isMultiline = (field.value || '').includes('\n') ||
                             /address|note|term|other_extracted_information/.test(field.key)
+                          const fieldStateClass = field.confidence === 'review'
+                            ? 'uncertain-field'
+                            : field.confidence === 'not_found'
+                              ? 'missing-field'
+                              : ''
                           return (
                             <label
-                              className={`form-field ${field.confidence === 'review' || field.confidence === 'not_found' ? 'uncertain-field' : ''}`}
+                              className={`form-field ${fieldStateClass}`}
                               key={field.key}
                             >
                               <span>
@@ -608,12 +795,14 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                                 <textarea
                                   rows={3}
                                   value={field.value || ''}
+                                  placeholder={field.confidence === 'not_found' ? 'Missing — enter manually' : ''}
                                   onChange={event => updateField(field.key, event.target.value)}
                                 />
                               ) : (
                                 <input
                                   value={field.value || ''}
                                   type={field.key === 'date' ? 'date' : 'text'}
+                                  placeholder={field.confidence === 'not_found' ? 'Missing — enter manually' : ''}
                                   onChange={event => updateField(field.key, event.target.value)}
                                 />
                               )}
@@ -621,7 +810,7 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                           )
                         })}
                         {sectionFields.length === 0 && (
-                          <p className="notice">No unclassified text. Use "+ Add field" to add notes or extra details.</p>
+                          <p className="notice" style={{ gridColumn: '1 / -1' }}>No unclassified text. Use &ldquo;Add field&rdquo; to add notes or extra details.</p>
                         )}
                       </div>
                     </div>
@@ -637,7 +826,7 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                     setItems(current => [...current, { ...EMPTY_ITEM }])
                     setResult(current => current ? { ...current, saved: false } : current)
                   }}>
-                    ＋ Add item
+                    <Plus size={14} /> Add item
                   </button>
                 </div>
                 <div className="table-wrapper">
@@ -653,13 +842,17 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                           <td><input aria-label={`Item ${index + 1} quantity`} value={item.quantity || ''} onChange={event => updateItem(index, 'quantity', event.target.value)} /></td>
                           <td><input aria-label={`Item ${index + 1} unit price`} value={item.unit_price || ''} onChange={event => updateItem(index, 'unit_price', event.target.value)} /></td>
                           <td><input aria-label={`Item ${index + 1} total`} value={item.total || ''} onChange={event => updateItem(index, 'total', event.target.value)} /></td>
-                          <td><button className="text-button danger-text" type="button" onClick={() => {
-                            setItems(current => current.filter((_, itemIndex) => itemIndex !== index))
-                            setResult(current => current ? { ...current, saved: false } : current)
-                          }}>Remove</button></td>
+                          <td>
+                            <button className="text-button danger-text" type="button" onClick={() => {
+                              setItems(current => current.filter((_, itemIndex) => itemIndex !== index))
+                              setResult(current => current ? { ...current, saved: false } : current)
+                            }}>
+                              <Trash2 size={13} /> Remove
+                            </button>
+                          </td>
                         </tr>
                       ))}
-                      {items.length === 0 && <tr><td colSpan={6}>No line items detected. Add rows when needed.</td></tr>}
+                      {items.length === 0 && <tr><td colSpan={6} className="empty-state">No line items detected. Add rows when needed.</td></tr>}
                     </tbody>
                   </table>
                 </div>
@@ -668,21 +861,32 @@ function ReceiptReview({ receipts, initialReceiptId, onReceiptSelected, onSaved 
                   <summary>Complete raw OCR text</summary>
                   <pre>{result.extracted_text || 'No readable text was returned.'}</pre>
                 </details>
+
                 <div className="review-save-actions">
-                  <label><input type="checkbox" checked={includeRawText} onChange={event => setIncludeRawText(event.target.checked)} /> Include raw text in export</label>
+                  <label>
+                    <input type="checkbox" checked={includeRawText} onChange={event => setIncludeRawText(event.target.checked)} />
+                    Include raw text in export
+                  </label>
                   <div>
                     <button className="secondary-button" type="button" onClick={downloadExcel} disabled={working !== ''}>
-                      {working === 'excel' ? 'Generating Excel…' : 'Download Excel'}
+                      <FileSpreadsheet size={14} /> {working === 'excel' ? 'Generating Excel…' : 'Download Excel'}
                     </button>
                     <button className="secondary-button" type="button" onClick={downloadPdf} disabled={working !== ''}>
-                      {working === 'pdf' ? 'Generating PDF…' : 'Download PDF'}
+                      <FileText size={14} /> {working === 'pdf' ? 'Generating PDF…' : 'Download PDF'}
                     </button>
                     <button className="primary-button" type="button" onClick={saveCorrections} disabled={working !== ''}>
-                      {working === 'save' ? 'Saving…' : 'Save corrections'}
+                      <Save size={14} /> {working === 'save' ? 'Saving…' : 'Save corrections'}
                     </button>
                   </div>
                 </div>
               </>
+            )}
+
+            {!result && (
+              <div className="empty-state" style={{ marginTop: '20px', border: '1px dashed rgba(255,255,255,0.1)', borderRadius: '12px' }}>
+                <ScanSearch size={28} style={{ margin: '0 auto 10px', color: '#ff6b70' }} />
+                <div>Click &ldquo;Run OCR Extraction&rdquo; above to extract merchant, payment, and line-item data from this document.</div>
+              </div>
             )}
           </div>
         </section>
