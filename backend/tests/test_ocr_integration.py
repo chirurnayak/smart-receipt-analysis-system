@@ -1490,7 +1490,8 @@ def test_batch_ocr_keeps_partial_results_and_persists_consolidated_pdf(
     )
     assert exported.status_code == 200
     report_pages = PdfReader(BytesIO(exported.content)).pages
-    assert len(report_pages) >= 3
+    assert len(report_pages) >= 1
+    assert sum(len(page.images) for page in report_pages) == 0
     report_text = "\n".join(page.extract_text() or "" for page in report_pages)
     assert "Batch ID" in report_text
     assert "CORNER SHOP" in report_text

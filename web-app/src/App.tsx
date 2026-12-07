@@ -4,7 +4,6 @@ import {
   ArrowRight,
   ArrowUp,
   ArrowUpDown,
-  BarChart3,
   CheckCircle2,
   ChevronRight,
   Download,
@@ -22,19 +21,17 @@ import {
   ScanLine,
   ScanSearch,
   Search,
-  Settings,
   Tags,
   Trash2,
   UploadCloud,
   X,
 } from 'lucide-react'
-import AnalyticsView from './components/AnalyticsView'
 import AuthPanel from './components/AuthPanel'
 import BulkUploadPanel from './components/BulkUploadPanel'
 import CategoriesPanel from './components/CategoriesPanel'
 import DashboardOverview from './components/DashboardOverview'
+import ReceiptHierarchyView from './components/ReceiptHierarchyView'
 import ReceiptReview from './components/ReceiptReview'
-import SettingsPanel from './components/SettingsPanel'
 import TransactionEditor from './components/TransactionEditor'
 import {
   ACCESS_TOKEN_KEY,
@@ -75,8 +72,6 @@ type NavPage =
   | 'All Receipts'
   | 'Categories'
   | 'OCR Review'
-  | 'Analytics'
-  | 'Settings'
 
 interface ToastItem {
   id: number
@@ -90,8 +85,6 @@ const VALID_PAGES: NavPage[] = [
   'All Receipts',
   'Categories',
   'OCR Review',
-  'Analytics',
-  'Settings',
 ]
 
 const formatCurrency = (amount: number) =>
@@ -163,6 +156,7 @@ function App() {
   const [actionLoading, setActionLoading] = useState('')
   const [formLoading, setFormLoading] = useState(false)
   const [refreshVersion, setRefreshVersion] = useState(0)
+  const [receiptViewMode, setReceiptViewMode] = useState<'hierarchy' | 'flat'>('hierarchy')
   const [toasts, setToasts] = useState<ToastItem[]>([])
 
   function pushToast(message: string, tone: 'success' | 'error' = 'success') {
@@ -171,6 +165,56 @@ function App() {
     window.setTimeout(() => {
       setToasts(current => current.filter(t => t.id !== id))
     }, 3800)
+  }
+
+  function toggleReceiptSelection(receiptId: number, checked: boolean) {
+    setSelectedReceiptIds(current => {
+      if (checked) return current.includes(receiptId) ? current : [...current, receiptId]
+      return current.filter(id => id !== receiptId)
+    })
+  }
+
+  function toggleReceiptSelectionMany(ids: number[], checked: boolean) {
+    setSelectedReceiptIds(current => {
+      if (checked) {
+        const merged = new Set([...current, ...ids])
+        return Array.from(merged)
+      }
+      const removeSet = new Set(ids)
+      return current.filter(id => !removeSet.has(id))
+    })
+  }
+
+  async function handleExportEntityPdf(receiptIds: number[], entityName: string) {
+    if (receiptIds.length === 0) return
+    setActionLoading('export-receipts-pdf')
+    setError('')
+    try {
+      await downloadReceiptPdfs(receiptIds, includeRawPdfText, {})
+      pushToast(`Exported PDF for "${entityName}".`)
+    } catch (requestError) {
+      setError(getErrorMessage(requestError, `Could not export PDF for ${entityName}.`))
+    } finally {
+      setActionLoading('')
+    }
+  }
+
+  async function handleExportCategoryPdf(categoryId: number | null, categoryName: string, receiptIds: number[]) {
+    if (receiptIds.length === 0) return
+    setActionLoading('export-receipts-pdf')
+    setError('')
+    try {
+      if (categoryId !== null) {
+        await downloadReceiptPdfs([], includeRawPdfText, { category_id: categoryId })
+      } else {
+        await downloadReceiptPdfs(receiptIds, includeRawPdfText, {})
+      }
+      pushToast(`Exported PDF for category "${categoryName}".`)
+    } catch (requestError) {
+      setError(getErrorMessage(requestError, `Could not export PDF for ${categoryName}.`))
+    } finally {
+      setActionLoading('')
+    }
   }
 
   useEffect(() => {
@@ -334,11 +378,6 @@ function App() {
     { name: 'All Receipts', icon: FileText },
     { name: 'Categories', icon: Tags },
     { name: 'OCR Review', icon: ScanSearch, badge: pendingReceipts > 0 ? pendingReceipts : undefined },
-  ]
-
-  const intelligenceNavigation: Array<{ name: NavPage; icon: typeof BarChart3 }> = [
-    { name: 'Analytics', icon: BarChart3 },
-    { name: 'Settings', icon: Settings },
   ]
 
   function navigateTo(nextPage: NavPage) {
@@ -625,7 +664,7 @@ function App() {
           <div className="brand-icon" style={{ margin: '0 auto 16px' }}>
             <ScanLine size={20} />
           </div>
-          <p style={{ margin: 0, color: '#a1a1aa', fontSize: '13px' }}>Verifying your ReceiptIQ session…</p>
+          <p style={{ margin: 0, color: '#6E5A3E', fontSize: '13px' }}>Verifying your ReceiptIQ session…</p>
         </div>
       </main>
     )
@@ -665,16 +704,6 @@ function App() {
       eyebrow: 'VERIFICATION',
       title: 'OCR Review',
       subtitle: 'Inspect original documents side-by-side with extracted fields and confidence scores.',
-    },
-    Analytics: {
-      eyebrow: 'INTELLIGENCE',
-      title: 'Analytics',
-      subtitle: 'Explore monthly expense trends, payment channels, and category distributions.',
-    },
-    Settings: {
-      eyebrow: 'PREFERENCES',
-      title: 'Settings',
-      subtitle: 'Manage your account profile, OCR engine preferences, and workspace session.',
     },
   }
 
@@ -732,28 +761,6 @@ function App() {
           </nav>
         </div>
 
-        <div className="nav-section">
-          <div className="nav-label">Intelligence</div>
-          <nav className="navigation" aria-label="Analytics and settings navigation">
-            {intelligenceNavigation.map(item => {
-              const Icon = item.icon
-              return (
-                <button
-                  key={item.name}
-                  type="button"
-                  className={`nav-item ${activePage === item.name ? 'active' : ''}`}
-                  onClick={() => navigateTo(item.name)}
-                >
-                  <span className="nav-icon-wrap">
-                    <Icon size={16} />
-                  </span>
-                  <span>{item.name}</span>
-                </button>
-              )
-            })}
-          </nav>
-        </div>
-
         <div className="sidebar-bottom">
           <div className="help-card">
             <div className="help-card-top">
@@ -797,16 +804,12 @@ function App() {
             </button>
             <div className="breadcrumb">
               <span>Workspace</span>
-              <ChevronRight size={13} color="#71717a" />
+              <ChevronRight size={13} color="#8C7350" />
               <strong>{activePage}</strong>
             </div>
           </div>
 
           <div className="topbar-right">
-            <span className="ocr-status-pill" title="Active OCR Engine Mode">
-              <span className={`ocr-status-dot ${user.gemini_ocr_enabled ? 'cloud' : ''}`} />
-              {user.gemini_ocr_enabled ? 'Gemini Cloud OCR' : 'Local OCR'}
-            </span>
             <span className="date-label tabular-nums">
               {new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
             </span>
@@ -888,25 +891,11 @@ function App() {
           ) : activePage === 'Categories' ? (
             <CategoriesPanel
               categories={categories}
-              onChanged={() => setRefreshVersion(value => value + 1)}
-            />
-          ) : activePage === 'Analytics' ? (
-            <AnalyticsView
               receipts={receipts}
-              categories={categories}
-              transactions={allTransactions}
-              receiptSummary={dashboardReceiptSummary}
-              onOpenReceiptReview={openReceiptReview}
-            />
-          ) : activePage === 'Settings' ? (
-            <SettingsPanel
-              user={user}
-              receiptCount={receipts.length}
-              categoryCount={categories.length}
-              transactionCount={allTransactions.length}
-              savingPreference={actionLoading === 'gemini-preference'}
-              onToggleGeminiOcr={changeGeminiOcrPreference}
-              onSignOut={signOut}
+              onChanged={() => setRefreshVersion(value => value + 1)}
+              onReviewReceipt={openReceiptReview}
+              onDownloadReceipt={receipt => void downloadReceipt(receipt)}
+              onDeleteReceipt={handleDeleteReceipt}
             />
           ) : (
             <div className="page-enter" style={{ display: 'grid', gap: '20px' }}>
@@ -943,15 +932,33 @@ function App() {
                       </>
                     )}
                     {isReceiptPage && (
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => setShowFiltersDrawer(v => !v)}
-                      >
-                        <Filter size={14} />
-                        {showFiltersDrawer ? 'Hide Filters' : 'Filters'}
-                        {activeFilterCount > 0 && <span className="nav-badge tabular-nums">{activeFilterCount}</span>}
-                      </button>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className={receiptViewMode === 'hierarchy' ? 'primary-button' : 'secondary-button'}
+                          style={{ padding: '6px 11px', fontSize: '12px' }}
+                          onClick={() => setReceiptViewMode('hierarchy')}
+                        >
+                          By Category &amp; Entity
+                        </button>
+                        <button
+                          type="button"
+                          className={receiptViewMode === 'flat' ? 'primary-button' : 'secondary-button'}
+                          style={{ padding: '6px 11px', fontSize: '12px' }}
+                          onClick={() => setReceiptViewMode('flat')}
+                        >
+                          Flat List
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => setShowFiltersDrawer(v => !v)}
+                        >
+                          <Filter size={14} />
+                          {showFiltersDrawer ? 'Hide Filters' : 'Filters'}
+                          {activeFilterCount > 0 && <span className="nav-badge tabular-nums">{activeFilterCount}</span>}
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1179,6 +1186,22 @@ function App() {
                   </div>
                 )}
 
+                {isReceiptPage && receiptViewMode === 'hierarchy' ? (
+                  <ReceiptHierarchyView
+                    receipts={filteredReceipts}
+                    categories={categories}
+                    selectedReceiptIds={selectedReceiptIds}
+                    actionLoading={actionLoading}
+                    onToggleReceipt={toggleReceiptSelection}
+                    onToggleMany={toggleReceiptSelectionMany}
+                    onReviewReceipt={openReceiptReview}
+                    onDownloadReceipt={receipt => void downloadReceipt(receipt)}
+                    onDeleteReceipt={handleDeleteReceipt}
+                    onExportEntityPdf={handleExportEntityPdf}
+                    onExportCategoryPdf={handleExportCategoryPdf}
+                    onEntityUpdated={() => setRefreshVersion(value => value + 1)}
+                  />
+                ) : (
                 <div className="table-wrapper">
                   <table>
                     <thead>
@@ -1357,6 +1380,7 @@ function App() {
                     <div className="empty-state">No matching transactions found. Add a transaction or run OCR on a receipt.</div>
                   )}
                 </div>
+                )}
 
                 <div className="table-footer">
                   {isReceiptPage
@@ -1383,7 +1407,7 @@ function App() {
         <div className="toast-stack" aria-live="polite">
           {toasts.map(toast => (
             <div key={toast.id} className={`toast-item ${toast.tone}`}>
-              <CheckCircle2 size={16} color={toast.tone === 'success' ? '#4ade80' : '#ff6b70'} />
+              <CheckCircle2 size={16} color={toast.tone === 'success' ? '#15803d' : '#8C7350'} />
               <span>{toast.message}</span>
             </div>
           ))}

@@ -18,6 +18,31 @@ export interface Receipt {
   batch_order: number | null
   category_id: number | null
   category_name: string | null
+  entity_group_id: number | null
+  entity_name: string | null
+  entity_missing: boolean
+}
+
+export interface EntityGroupHierarchyNode {
+  entity_group_id: number | null
+  entity_name: string
+  address: string | null
+  is_missing: boolean
+  receipt_count: number
+  receipts: Receipt[]
+}
+
+export interface CategoryHierarchyNode {
+  category_id: number | null
+  category_name: string
+  color: string
+  receipt_count: number
+  entities: EntityGroupHierarchyNode[]
+}
+
+export interface ReceiptHierarchy {
+  total_receipts: number
+  categories: CategoryHierarchyNode[]
 }
 
 export interface ReceiptBatchItem {
@@ -65,6 +90,7 @@ export interface ReceiptCategory {
 
 export interface ReceiptFilters {
   category_id?: number
+  entity_group_id?: number
   uncategorized?: boolean
   date_from?: string
   date_to?: string
@@ -218,6 +244,11 @@ export async function listReceipts(filters: ReceiptFilters = {}): Promise<Receip
   return data
 }
 
+export async function getReceiptHierarchy(filters: ReceiptFilters = {}): Promise<ReceiptHierarchy> {
+  const { data } = await api.get<ReceiptHierarchy>('/receipts/hierarchy', { params: filters })
+  return data
+}
+
 export async function getReceiptFilterSummary(filters: ReceiptFilters = {}): Promise<ReceiptFilterSummary> {
   const { data } = await api.get<ReceiptFilterSummary>('/receipts/filter-summary', { params: filters })
   return data
@@ -262,6 +293,11 @@ export async function deleteCategory(id: number): Promise<void> {
 
 export async function assignReceiptCategory(receiptId: number, categoryId: number | null): Promise<Receipt> {
   const { data } = await api.patch<Receipt>(`/receipts/${receiptId}/category`, { category_id: categoryId })
+  return data
+}
+
+export async function updateReceiptEntity(receiptId: number, entityName: string): Promise<Receipt> {
+  const { data } = await api.patch<Receipt>(`/receipts/${receiptId}/entity`, { entity_name: entityName })
   return data
 }
 
@@ -446,14 +482,18 @@ export async function downloadReceiptExcels(
   includeRawText: boolean,
   scope: ReceiptExportScope = {},
 ): Promise<void> {
-  const { data, headers } = await api.post<Blob>(
-    '/exports/receipts/excel',
-    { ...(receiptIds.length ? { receipt_ids: receiptIds } : {}), ...scope, include_raw_text: includeRawText },
-    { responseType: 'blob' },
-  )
-  const disposition = headers['content-disposition'] as string | undefined
-  const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'receipt-extractions.xlsx'
-  saveBlob(data, filename)
+  try {
+    const { data, headers } = await api.post<Blob>(
+      '/exports/receipts/excel',
+      { ...(receiptIds.length ? { receipt_ids: receiptIds } : {}), ...scope, include_raw_text: includeRawText },
+      { responseType: 'blob' },
+    )
+    const disposition = headers['content-disposition'] as string | undefined
+    const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] || 'receipt-extractions.xlsx'
+    saveBlob(data, filename)
+  } catch (error) {
+    await rethrowReadableBlobError(error)
+  }
 }
 
 export async function downloadConsolidatedPdf(

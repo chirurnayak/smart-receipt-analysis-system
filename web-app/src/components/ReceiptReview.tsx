@@ -321,15 +321,15 @@ export default function ReceiptReview({
           {selectedReceipt && (
             <div className="doc-meta-strip">
               <span className="doc-meta-chip">
-                <FileText size={13} color="#ff6b70" />
+                <FileText size={13} color="#8C7350" />
                 {isPdf ? 'PDF Document' : 'Image Receipt'}
               </span>
               <span className="doc-meta-chip">
-                <Calendar size={13} color="#a1a1aa" />
+                <Calendar size={13} color="#6E5A3E" />
                 {new Date(selectedReceipt.upload_date).toLocaleDateString('en-IN')}
               </span>
               <span className="doc-meta-chip">
-                Category: <strong style={{ color: '#f5f5f5' }}>{selectedReceipt.category_name || 'Uncategorized'}</strong>
+                Category: <strong style={{ color: '#3B2F20' }}>{selectedReceipt.category_name || 'Uncategorized'}</strong>
               </span>
             </div>
           )}
@@ -605,7 +605,7 @@ export default function ReceiptReview({
 
           {!result && (
             <div className="empty-state" style={{ marginTop: '20px' }}>
-              <ScanSearch size={28} style={{ margin: '0 auto 10px', color: '#ff6b70' }} />
+              <ScanSearch size={28} style={{ margin: '0 auto 10px', color: '#8C7350' }} />
               <div>Run OCR to extract and review this receipt.</div>
             </div>
           )}

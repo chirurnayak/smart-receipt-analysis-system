@@ -44,6 +44,9 @@ class ReceiptOut(BaseModel):
     batch_order: int | None = None
     category_id: int | None = None
     category_name: str | None = None
+    entity_group_id: int | None = None
+    entity_name: str | None = None
+    entity_missing: bool = False
 
 
 class CategoryFieldDefinition(BaseModel):
@@ -120,6 +123,32 @@ class ReceiptFilterSummary(BaseModel):
 
 class ReceiptCategoryUpdate(BaseModel):
     category_id: int | None = None
+
+
+class ReceiptEntityUpdate(BaseModel):
+    entity_name: str = Field(min_length=1, max_length=255)
+
+
+class EntityGroupHierarchyNode(BaseModel):
+    entity_group_id: int | None = None
+    entity_name: str
+    address: str | None = None
+    is_missing: bool = False
+    receipt_count: int
+    receipts: list[ReceiptOut] = Field(default_factory=list)
+
+
+class CategoryHierarchyNode(BaseModel):
+    category_id: int | None = None
+    category_name: str
+    color: str = "#64748b"
+    receipt_count: int
+    entities: list[EntityGroupHierarchyNode] = Field(default_factory=list)
+
+
+class ReceiptHierarchyOut(BaseModel):
+    total_receipts: int
+    categories: list[CategoryHierarchyNode] = Field(default_factory=list)
 
 
 class TransactionBase(BaseModel):
@@ -292,6 +321,7 @@ class SaveReceiptExtraction(BaseModel):
 class ReceiptPdfRequest(BaseModel):
     receipt_ids: list[int] | None = Field(default=None, min_length=1, max_length=5000)
     category_id: int | None = Field(default=None, gt=0)
+    entity_group_id: int | None = Field(default=None, gt=0)
     uncategorized: bool = False
     date_from: datetime | None = None
     date_to: datetime | None = None
@@ -316,6 +346,7 @@ class ReceiptPdfRequest(BaseModel):
             raise ValueError("Choose either a category or uncategorized receipts")
         if not self.receipt_ids and not any((
             self.category_id is not None,
+            self.entity_group_id is not None,
             self.uncategorized,
             self.date_from,
             self.date_to,

@@ -9,7 +9,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from pypdf import PdfReader, PdfWriter
 from reportlab.lib import colors
@@ -299,7 +299,7 @@ def _auto_size_sheet(sheet, min_width: int = 14, max_width: int = 52) -> None:
 
 
 def receipt_documents_excel(
-    documents: list[tuple[Receipt, ReceiptExtraction]],
+    documents: list[tuple[Receipt, ReceiptExtraction | None]],
     include_raw_text: bool = False,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
@@ -307,12 +307,266 @@ def receipt_documents_excel(
     year: int | None = None,
 ) -> BytesIO:
     workbook = Workbook()
-    header_fill = PatternFill(start_color="2859E8", end_color="2859E8", fill_type="solid")
+    header_fill = PatternFill(start_color="8C7350", end_color="8C7350", fill_type="solid")
     header_font = Font(bold=True, color="FFFFFF")
+    section_fill = PatternFill(start_color="E6E2D0", end_color="E6E2D0", fill_type="solid")
+    section_font = Font(bold=True, size=12, color="3B2F20")
+    total_fill = PatternFill(start_color="F3EDE2", end_color="F3EDE2", fill_type="solid")
+    grand_fill = PatternFill(start_color="C0A24A", end_color="C0A24A", fill_type="solid")
+    bold_font = Font(bold=True, color="3B2F20")
+    label_font = Font(bold=True, color="6E5A3E")
+    thin_side = Side(style="thin", color="D5CEB8")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    currency_fmt = "₹#,##0.00"
 
-    summary_sheet = workbook.active
-    summary_sheet.title = "Receipt Summary"
-    summary_headers = ["Receipt ID", "Filename", "Category", "Uploaded", "OCR Engine", "Status", "Section", "Field", "Value", "Confidence"]
+    report_sheet = workbook.active
+    report_sheet.title = "Consolidated Report"
+    report_sheet.append(["Consolidated Receipt Report"])
+    report_sheet["A1"].font = Font(bold=True, size=14, color="3B2F20")
+    subtitle_parts = [
+        f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"Selected receipts: {len(documents)}",
+    ]
+    if date_from or date_to:
+        subtitle_parts.append(
+            f"Range: {date_from.strftime('%d-%m-%Y') if date_from else '...'} to {date_to.strftime('%d-%m-%Y') if date_to else '...'}"
+        )
+    report_sheet.append([" · ".join(subtitle_parts)])
+    report_sheet["A2"].font = Font(size=10, color="6E5A3E")
+    report_sheet.append([])
+    report_sheet.freeze_panes = "A4"
+
+    # Group receipts by (kind, category_label) and stable entity_group_id (or normalized entity fallback)
+    category_groups: dict[tuple[str, str], dict[str, dict]] = {}
+    for receipt, extraction in documents:
+        fields = _normalized_fields(extraction) if extraction is not None else []
+        category_label = receipt.category_name or _receipt_category_label(receipt, extraction) or "Uncategorized"
+        kind = _category_kind(category_label, fields)
+
+        entity_group = getattr(receipt, "entity_group", None)
+        if entity_group is not None and not entity_group.is_missing:
+            entity_name = entity_group.name
+            entity_address = entity_group.address or ""
+            stable_key = f"id:{entity_group.id}"
+        else:
+            if kind == "temple":
+                entity_name = (
+                    _field_lookup(fields, "temple_name", "organization_name", "merchant_name")
+                    or (extraction.extracted_merchant if extraction and extraction.extracted_merchant else None)
+                    or "Unknown Temple"
+                )
+                entity_address = _field_lookup(fields, "temple_address", "merchant_address", "address")
+            else:
+                entity_name = (
+                    _field_lookup(fields, "merchant_name", "vendor_name", "organization_name", "temple_name")
+                    or (extraction.extracted_merchant if extraction and extraction.extracted_merchant else None)
+                    or "Unknown Merchant"
+                )
+                entity_address = _field_lookup(fields, "merchant_address", "temple_address", "address")
+            stable_key = None
+
+        cat_key = (kind, category_label)
+        entities = category_groups.setdefault(cat_key, {})
+        norm_name = _normalize_entity_text(entity_name)
+        norm_addr = _normalize_entity_text(entity_address)
+        pin = _extract_pin_code(entity_address) or _extract_pin_code(entity_name)
+
+        if stable_key is not None:
+            matched_key = stable_key if stable_key in entities else None
+        else:
+            matched_key = _find_matching_entity_group(entities, entity_name, entity_address)
+
+        if matched_key is None:
+            matched_key = stable_key or f"{norm_name}::{norm_addr}"
+            entities[matched_key] = {
+                "name": entity_name,
+                "norm_name": norm_name,
+                "address": entity_address,
+                "norm_address": norm_addr,
+                "pin": pin,
+                "category_label": category_label,
+                "kind": kind,
+                "documents": [],
+            }
+        entities[matched_key]["documents"].append((receipt, extraction, fields))
+
+    grand_total = Decimal("0.00")
+    total_groups = 0
+    first_filter_range: str | None = None
+
+    for (kind, category_label), entities in category_groups.items():
+        for group in entities.values():
+            total_groups += 1
+            docs = group["documents"]
+
+            def _doc_sort_key(doc_tuple):
+                rcpt, ext_row, norm_fields = doc_tuple
+                amt, _ = _consolidated_receipt_amount(ext_row, fields=norm_fields)
+                return (amt is None, -(amt or Decimal("0")), rcpt.id)
+
+            sorted_docs = sorted(docs, key=_doc_sort_key)
+
+            # Section heading
+            report_sheet.append([group["name"].upper()])
+            sec_row = report_sheet.max_row
+            for col_idx in range(1, 7):
+                c = report_sheet.cell(row=sec_row, column=col_idx)
+                c.fill = section_fill
+                c.font = section_font
+
+            # Entity metadata displayed ONCE per group
+            name_label = "Temple Name:" if kind == "temple" else "Merchant / Entity:"
+            report_sheet.append([name_label, group["name"]])
+            report_sheet.cell(row=report_sheet.max_row, column=1).font = label_font
+            report_sheet.cell(row=report_sheet.max_row, column=2).font = bold_font
+
+            report_sheet.append(["Address:", group["address"] or "—"])
+            report_sheet.cell(row=report_sheet.max_row, column=1).font = label_font
+
+            report_sheet.append(["Category:", category_label])
+            report_sheet.cell(row=report_sheet.max_row, column=1).font = label_font
+
+            if kind == "temple":
+                headers = ["Sl. No.", "Receipt Number", "Date", "Donor Name", "Amount"]
+                amount_col = 5
+            elif kind == "vegetable":
+                headers = ["Sl. No.", "Receipt Number", "Date", "Item / Product", "Quantity", "Unit Price", "Amount"]
+                amount_col = 7
+            else:
+                headers = ["Sl. No.", "Receipt Number", "Date", "Payer / Description", "Payment Method", "Amount"]
+                amount_col = 6
+
+            report_sheet.append(headers)
+            hdr_row = report_sheet.max_row
+            for col_idx in range(1, len(headers) + 1):
+                c = report_sheet.cell(row=hdr_row, column=col_idx)
+                c.font = header_font
+                c.fill = header_fill
+                c.border = cell_border
+                c.alignment = Alignment(
+                    horizontal="right" if col_idx == amount_col else ("center" if col_idx == 1 else "left"),
+                    vertical="center",
+                )
+
+            group_total = Decimal("0.00")
+            for idx, (receipt, ext_row, fields) in enumerate(sorted_docs, start=1):
+                amt, _ = _consolidated_receipt_amount(ext_row, fields=fields)
+                if amt is not None:
+                    group_total += amt
+                receipt_no = (
+                    _field_lookup(fields, "receipt_number", "invoice_number", "bill_number")
+                    or (ext_row.extracted_receipt_number if ext_row and ext_row.extracted_receipt_number else "")
+                )
+                date_str, _ = _receipt_date_display(fields, ext_row)
+                if date_str == "—":
+                    date_str = ""
+
+                if kind == "temple":
+                    donor = (
+                        _field_lookup(fields, "donor_name", "payer_name", "customer_name")
+                        or (ext_row.extracted_donor if ext_row and ext_row.extracted_donor else "")
+                    )
+                    row_values = [
+                        idx,
+                        receipt_no,
+                        date_str,
+                        donor,
+                        float(amt) if amt is not None else "",
+                    ]
+                elif kind == "vegetable":
+                    item_desc = ""
+                    qty_val = ""
+                    unit_val = ""
+                    if ext_row is not None and ext_row.items:
+                        sorted_items = sorted(ext_row.items, key=lambda it: it.position)
+                        item_desc = ", ".join(it.description for it in sorted_items if it.description)
+                        if len(sorted_items) == 1:
+                            qty_val = sorted_items[0].quantity or ""
+                            unit_val = sorted_items[0].unit_price or ""
+                    if not item_desc:
+                        item_desc = _field_lookup(fields, "item_name", "product_name", "description") or receipt.original_filename
+                    row_values = [
+                        idx,
+                        receipt_no,
+                        date_str,
+                        item_desc,
+                        qty_val,
+                        unit_val,
+                        float(amt) if amt is not None else "",
+                    ]
+                else:
+                    payer = (
+                        _field_lookup(fields, "payer_name", "donor_name", "customer_name", "description")
+                        or (ext_row.extracted_donor if ext_row and ext_row.extracted_donor else "")
+                        or receipt.original_filename
+                    )
+                    pay_method = (
+                        _field_lookup(fields, "payment_method")
+                        or (ext_row.extracted_payment_method if ext_row and ext_row.extracted_payment_method else "")
+                    )
+                    row_values = [
+                        idx,
+                        receipt_no,
+                        date_str,
+                        payer,
+                        pay_method,
+                        float(amt) if amt is not None else "",
+                    ]
+
+                report_sheet.append(row_values)
+                cur_row = report_sheet.max_row
+                for col_idx in range(1, len(headers) + 1):
+                    c = report_sheet.cell(row=cur_row, column=col_idx)
+                    c.border = cell_border
+                    if col_idx == 1:
+                        c.alignment = Alignment(horizontal="center", vertical="center")
+                    elif col_idx == amount_col:
+                        c.alignment = Alignment(horizontal="right", vertical="center")
+                        if amt is not None:
+                            c.number_format = currency_fmt
+                    else:
+                        c.alignment = Alignment(horizontal="left", vertical="center")
+
+            if first_filter_range is None and sorted_docs:
+                last_col_letter = get_column_letter(len(headers))
+                first_filter_range = f"A{hdr_row}:{last_col_letter}{report_sheet.max_row}"
+
+            grand_total += group_total
+            total_row_vals = [""] * len(headers)
+            total_row_vals[0] = "Total"
+            total_row_vals[3] = f"{len(sorted_docs)} receipt(s)"
+            total_row_vals[amount_col - 1] = float(group_total)
+            report_sheet.append(total_row_vals)
+            tot_row = report_sheet.max_row
+            for col_idx in range(1, len(headers) + 1):
+                c = report_sheet.cell(row=tot_row, column=col_idx)
+                c.font = bold_font
+                c.fill = total_fill
+                c.border = cell_border
+                if col_idx == amount_col:
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    c.number_format = currency_fmt
+
+            report_sheet.append([])
+
+    if documents:
+        grand_row_vals = ["GRAND TOTAL", "", "", f"{len(documents)} receipt(s) across {total_groups} group(s)", float(grand_total)]
+        report_sheet.append(grand_row_vals)
+        g_row = report_sheet.max_row
+        for col_idx in range(1, 6):
+            c = report_sheet.cell(row=g_row, column=col_idx)
+            c.font = Font(bold=True, color="3B2F20")
+            c.fill = grand_fill
+            c.border = cell_border
+            if col_idx == 5:
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = currency_fmt
+
+    if first_filter_range is not None:
+        report_sheet.auto_filter.ref = first_filter_range
+
+    summary_sheet = workbook.create_sheet(title="Receipt Summary")
+    summary_headers = ["Receipt ID", "Filename", "Category", "Entity", "Uploaded", "OCR Engine", "Status", "Section", "Field", "Value", "Confidence"]
     summary_sheet.append(summary_headers)
     for cell in summary_sheet[1]:
         cell.font = header_font
@@ -354,10 +608,27 @@ def receipt_documents_excel(
     section_labels = dict(SECTION_TITLES)
 
     for receipt, extraction in documents:
-        fields = _normalized_fields(extraction)
         uploaded = receipt.upload_date.strftime("%Y-%m-%d %H:%M")
         category_name = receipt.category_name or "Uncategorized"
+        entity_label = receipt.entity_name or ""
 
+        if extraction is None:
+            summary_sheet.append([
+                receipt.id,
+                receipt.original_filename,
+                category_name,
+                entity_label,
+                uploaded,
+                "",
+                receipt.processing_status,
+                "Status",
+                "OCR Status",
+                _ocr_status_placeholder(receipt),
+                "not_found",
+            ])
+            continue
+
+        fields = [f for f in _normalized_fields(extraction) if f["key"] != "amount_in_words"]
         summary_fields = [
             f for f in fields
             if f["section"] in SUMMARY_SECTIONS and (f["value"] is not None and str(f["value"]).strip() != "")
@@ -370,6 +641,7 @@ def receipt_documents_excel(
                 receipt.id,
                 receipt.original_filename,
                 category_name,
+                entity_label,
                 uploaded,
                 extraction.engine,
                 extraction.status,
@@ -419,19 +691,20 @@ def receipt_documents_excel(
                     extraction.raw_text,
                 ])
 
-    category_groups: dict[str, list[Decimal]] = {}
+    category_amount_groups: dict[str, list[Decimal]] = {}
     for receipt, extraction in documents:
         category_name = receipt.category_name or "Uncategorized"
-        category_groups.setdefault(category_name, [])
-        amount = _confirmed_receipt_amount(extraction)
-        if amount is not None:
-            category_groups[category_name].append(amount)
+        category_amount_groups.setdefault(category_name, [])
+        if extraction is not None:
+            amount, _ = _consolidated_receipt_amount(extraction)
+            if amount is not None:
+                category_amount_groups[category_name].append(amount)
     receipts_by_category: dict[str, int] = {}
     for receipt, _ in documents:
         category_name = receipt.category_name or "Uncategorized"
         receipts_by_category[category_name] = receipts_by_category.get(category_name, 0) + 1
     for category_name in sorted(receipts_by_category):
-        amounts = category_groups[category_name]
+        amounts = category_amount_groups[category_name]
         category_sheet.append([
             category_name,
             receipts_by_category[category_name],
@@ -447,7 +720,7 @@ def receipt_documents_excel(
             year or "",
         ])
 
-    for sheet in (summary_sheet, items_sheet, other_sheet, category_sheet):
+    for sheet in (report_sheet, summary_sheet, items_sheet, other_sheet, category_sheet):
         _auto_size_sheet(sheet)
 
     output = BytesIO()
@@ -735,16 +1008,8 @@ def consolidated_receipt_pdf(
             raw_text = escape(extraction.raw_text or "").replace("\n", "<br/>")
             story.extend([Paragraph(raw_text or "No text captured.", body), Spacer(1, 8)])
 
-    if source_pdf_path is not None:
-        story.extend([
-            PageBreak(),
-            Paragraph("Appendix: Original Receipt Pages", title_style),
-            Paragraph("Pages below are the original selected files in their upload order.", body),
-        ])
     document.build(story)
     output.seek(0)
-    if source_pdf_path is not None:
-        return append_source_pdf(output, source_pdf_path)
     return output
 
 
@@ -886,7 +1151,6 @@ def grouped_temple_pdf(
             Paragraph("Receipt No.", body),
             Paragraph("Date", body),
             Paragraph("Donor Name", body),
-            Paragraph("Amount in Words", body),
             Paragraph("Amount", body),
         ]]
 
@@ -909,13 +1173,12 @@ def grouped_temple_pdf(
                 Paragraph(escape(str(rec["receipt_no"])), body),
                 Paragraph(escape(str(rec["date_str"])), body),
                 Paragraph(escape(str(rec["donor_name"])), body),
-                Paragraph(escape(str(rec["amount_words"])), body),
                 Paragraph(escape(amt_text), body),
             ])
 
         donation_table = Table(
             table_rows,
-            colWidths=[38, 68, 66, 115, 152, 80],
+            colWidths=[42, 82, 78, 222, 95],
             repeatRows=1,
             hAlign="LEFT",
         )
@@ -1053,16 +1316,13 @@ def consolidated_category_report_pdf(
     include_raw_text: bool = False,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
-    append_originals: bool = True,
+    append_originals: bool = False,
     report_title: str | None = None,
     batch_id: str | None = None,
 ) -> tuple[BytesIO, list[str]]:
     """Build one consolidated A4 PDF grouped by category and entity using WeasyPrint + Jinja2."""
+    del file_items, append_originals
     warnings: list[str] = []
-    combined_originals: BytesIO | None = None
-    if append_originals and file_items:
-        combined_originals, file_warnings = combine_valid_documents_to_pdf(file_items)
-        warnings.extend(file_warnings)
 
     category_groups: dict[tuple[str, str], dict[str, dict]] = {}
     unscanned_files: list[str] = []
@@ -1189,7 +1449,6 @@ def consolidated_category_report_pdf(
                         or (ext.extracted_donor if ext else None)
                         or (_ocr_status_placeholder(receipt) if ext is None else "—")
                     )
-                    amt_words = _field_lookup(fields, "amount_in_words") or "—"
                     if amt_val is not None:
                         amt_dec = amt_val
                         group_total += amt_dec
@@ -1212,7 +1471,6 @@ def consolidated_category_report_pdf(
                         "receipt_no": receipt_no,
                         "date": date_str,
                         "donor": donor,
-                        "amount_words": amt_words,
                         "amount_text": amt_text,
                     })
 
@@ -1333,19 +1591,8 @@ def consolidated_category_report_pdf(
             "groups": rendered_groups,
             "overall_total_text": f"₹{overall_total:,.2f}",
             "include_raw_text": include_raw_text,
-            "has_appendix": combined_originals is not None,
+            "has_appendix": False,
         },
     )
-
-    if combined_originals is not None:
-        writer = PdfWriter()
-        for page in PdfReader(output, strict=False).pages:
-            writer.add_page(page)
-        for page in PdfReader(combined_originals, strict=False).pages:
-            writer.add_page(page)
-        merged = BytesIO()
-        writer.write(merged)
-        merged.seek(0)
-        return merged, warnings
 
     return output, warnings

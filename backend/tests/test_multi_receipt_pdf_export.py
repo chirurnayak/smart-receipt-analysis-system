@@ -80,10 +80,9 @@ def test_export_selected_pdf_supports_unreviewed_mixed_files_and_no_409(
     reader = PdfReader(BytesIO(mixed_pdf.content))
     full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
     assert "Consolidated Receipt Report" in full_text
-    assert "Appendix: Original Receipt Documents" in full_text
-    assert "PDF Receipt 4" in full_text
-    # At least 1 report page + 4 original pages = 5 pages
-    assert len(reader.pages) >= 5
+    assert "Appendix: Original Receipt Documents" not in full_text
+    assert sum(len(page.images) for page in reader.pages) == 0
+    assert len(reader.pages) >= 1
 
 
 def test_consolidated_category_pdf_temple_vegetable_mixed_and_multipage(
@@ -255,11 +254,12 @@ def test_bulk_batch_pdf_groups_five_receipts_for_one_temple(
     assert "Total number of receipts: 5" in report_text
     assert "Total donation amount: ₹1,500.00" in report_text
     assert "Combined Total: ₹1,500.00" in report_text
+    assert "Amount in Words" not in report_text
     for index, (donor, amount, amount_words) in enumerate(donors):
         assert donor in report_text
         assert str(501 + index) in report_text
         assert f"2026-12-0{index + 1}" in report_text
-        assert amount_words in report_text
+        assert amount_words not in report_text
         assert f"₹{amount}.00" in report_text
 
 
@@ -622,7 +622,7 @@ def test_descending_amount_sorting_example_and_1000_plus_receipts_scale():
     for i in range(1, 1001):
         assert f"A-{i}" in alpha_section
 
-    row_pattern = re.compile(r"A-(\d+)\s+\S+\s+Alpha(Donor|Missing)-(\d+)\s+—\s+(₹[\d,]+\.\d{2}|—)")
+    row_pattern = re.compile(r"A-(\d+)\s+\S+\s+Alpha(Donor|Missing)-(\d+)\s+(₹[\d,]+\.\d{2}|—)")
     parsed_alpha_rows = row_pattern.findall(alpha_section)
     assert len(parsed_alpha_rows) == 1000
 

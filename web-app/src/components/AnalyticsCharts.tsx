@@ -84,13 +84,13 @@ export function MonthlyExpenseChart({ transactions }: { transactions: Transactio
                 <div
                   key={ratio}
                   style={{
-                    borderBottom: '1px dashed rgba(255,255,255,0.07)',
+                    borderBottom: '1px dashed rgba(140, 115, 80, 0.18)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'flex-start',
                   }}
                 >
-                  <span style={{ fontSize: '10px', color: '#71717a', transform: 'translateY(-8px)', fontVariantNumeric: 'tabular-nums' }}>
+                  <span style={{ fontSize: '10px', color: '#8C7350', transform: 'translateY(-8px)', fontVariantNumeric: 'tabular-nums' }}>
                     {formatCompactCurrency(maxTotal * ratio)}
                   </span>
                 </div>
@@ -128,11 +128,11 @@ export function MonthlyExpenseChart({ transactions }: { transactions: Transactio
                           whiteSpace: 'nowrap',
                         }}
                       >
-                        <div style={{ fontSize: '11px', color: '#a1a1aa' }}>{bucket.label}</div>
-                        <div className="tabular-nums" style={{ fontSize: '13px', fontWeight: 700, color: '#f5f5f5' }}>
+                        <div style={{ fontSize: '11px', color: '#6E5A3E' }}>{bucket.label}</div>
+                        <div className="tabular-nums" style={{ fontSize: '13px', fontWeight: 700, color: '#3B2F20' }}>
                           {formatCurrency(bucket.total)}
                         </div>
-                        <div style={{ fontSize: '10.5px', color: '#ff6b70' }}>
+                        <div style={{ fontSize: '10.5px', color: '#8C7350' }}>
                           {bucket.count} transaction{bucket.count === 1 ? '' : 's'}
                         </div>
                       </div>
@@ -154,11 +154,11 @@ export function MonthlyExpenseChart({ transactions }: { transactions: Transactio
                           height: `${heightPct}%`,
                           borderRadius: '8px 8px 3px 3px',
                           background: isHovered
-                            ? 'linear-gradient(180deg, #ff6b70 0%, #e63946 100%)'
-                            : 'linear-gradient(180deg, #e63946 0%, #8f1419 100%)',
+                            ? 'linear-gradient(180deg, #8C7350 0%, #C0A24A 100%)'
+                            : 'linear-gradient(180deg, #C0A24A 0%, #8C7350 100%)',
                           boxShadow: isHovered
-                            ? '0 0 20px rgba(230, 57, 70, 0.45), 0 1px 0 rgba(255,255,255,0.28) inset'
-                            : '0 4px 12px rgba(0,0,0,0.35), 0 1px 0 rgba(255,255,255,0.18) inset',
+                            ? '0 0 20px rgba(192, 162, 74, 0.45), 0 1px 0 rgba(140, 115, 80, 0.40) inset'
+                            : '0 4px 12px rgba(59, 47, 32, 0.10), 0 1px 0 rgba(140, 115, 80, 0.40) inset',
                           transition: 'all 0.2s cubic-bezier(0.22, 1, 0.36, 1)',
                           transform: isHovered ? 'translateY(-2px)' : 'none',
                         }}
@@ -169,7 +169,7 @@ export function MonthlyExpenseChart({ transactions }: { transactions: Transactio
                         marginTop: '8px',
                         fontSize: '11px',
                         fontWeight: isHovered ? 700 : 500,
-                        color: isHovered ? '#f5f5f5' : '#a1a1aa',
+                        color: isHovered ? '#3B2F20' : '#6E5A3E',
                         whiteSpace: 'nowrap',
                       }}
                     >
@@ -236,7 +236,7 @@ export function PaymentTrendsChart({ transactions }: { transactions: Transaction
     return { line, area, coords, width, height }
   }, [recentTrendPoints])
 
-  const barColors = ['#e63946', '#ff6b70', '#a4161a', '#71717a', '#52525b']
+  const barColors = ['#C0A24A', '#8C7350', '#8C7350', '#8C7350', '#A68938']
 
   return (
     <section className="panel">
@@ -256,24 +256,24 @@ export function PaymentTrendsChart({ transactions }: { transactions: Transaction
       ) : (
         <div className="chart-surface" style={{ display: 'grid', gap: '16px' }}>
           {sparklinePath && (
-            <div style={{ borderBottom: '1px solid rgba(255,255,255,0.06)', paddingBottom: '12px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#a1a1aa', marginBottom: '6px' }}>
+            <div style={{ borderBottom: '1px solid rgba(140, 115, 80, 0.15)', paddingBottom: '12px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#6E5A3E', marginBottom: '6px' }}>
                 <span>Recent transaction amounts ({recentTrendPoints.length} latest)</span>
-                <span className="tabular-nums" style={{ color: '#ff6b70', fontWeight: 600 }}>
+                <span className="tabular-nums" style={{ color: '#8C7350', fontWeight: 600 }}>
                   {recentTrendPoints[0]?.date} – {recentTrendPoints[recentTrendPoints.length - 1]?.date}
                 </span>
               </div>
               <svg viewBox={`0 0 ${sparklinePath.width} ${sparklinePath.height}`} style={{ width: '100%', height: '58px', overflow: 'visible' }}>
                 <defs>
                   <linearGradient id="crimsonAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#e63946" stopOpacity="0.35" />
-                    <stop offset="100%" stopColor="#e63946" stopOpacity="0.0" />
+                    <stop offset="0%" stopColor="#C0A24A" stopOpacity="0.35" />
+                    <stop offset="100%" stopColor="#C0A24A" stopOpacity="0.0" />
                   </linearGradient>
                 </defs>
                 <path d={sparklinePath.area} fill="url(#crimsonAreaGrad)" />
-                <path d={sparklinePath.line} fill="none" stroke="#ff6b70" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                <path d={sparklinePath.line} fill="none" stroke="#8C7350" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
                 {sparklinePath.coords.map((pt, i) => (
-                  <circle key={i} cx={pt.x} cy={pt.y} r="2.6" fill="#f5f5f5" stroke="#e63946" strokeWidth="1.5" />
+                  <circle key={i} cx={pt.x} cy={pt.y} r="2.6" fill="#3B2F20" stroke="#C0A24A" strokeWidth="1.5" />
                 ))}
               </svg>
             </div>
@@ -285,12 +285,12 @@ export function PaymentTrendsChart({ transactions }: { transactions: Transaction
               return (
                 <div key={method.label} style={{ display: 'grid', gap: '5px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
-                    <span style={{ color: '#f5f5f5', fontWeight: 600 }}>{method.label}</span>
-                    <span className="tabular-nums" style={{ color: '#a1a1aa', fontSize: '11.5px' }}>
-                      <strong style={{ color: '#f5f5f5' }}>{formatCurrency(method.total)}</strong> · {method.count} ({share}%)
+                    <span style={{ color: '#3B2F20', fontWeight: 600 }}>{method.label}</span>
+                    <span className="tabular-nums" style={{ color: '#6E5A3E', fontSize: '11.5px' }}>
+                      <strong style={{ color: '#3B2F20' }}>{formatCurrency(method.total)}</strong> · {method.count} ({share}%)
                     </span>
                   </div>
-                  <div style={{ height: '7px', borderRadius: '999px', background: 'rgba(255,255,255,0.06)', overflow: 'hidden' }}>
+                  <div style={{ height: '7px', borderRadius: '999px', background: 'rgba(140, 115, 80, 0.15)', overflow: 'hidden' }}>
                     <div
                       style={{
                         width: `${Math.max(4, share)}%`,
@@ -319,12 +319,12 @@ export function CategoryDistributionChart({
   categories: ReceiptCategory[]
 }) {
   const distribution = useMemo(() => {
-    const colorMap = new Map(categories.map(c => [c.id, c.color || '#e63946']))
+    const colorMap = new Map(categories.map(c => [c.id, c.color || '#C0A24A']))
     const counts = new Map<string, { label: string; count: number; color: string }>()
     for (const r of receipts) {
       const key = r.category_id ? String(r.category_id) : 'uncategorized'
       const label = r.category_name || 'Uncategorized'
-      const color = r.category_id ? (colorMap.get(r.category_id) || '#e63946') : '#52525b'
+      const color = r.category_id ? (colorMap.get(r.category_id) || '#C0A24A') : '#A68938'
       const cur = counts.get(key)
       if (cur) cur.count += 1
       else counts.set(key, { label, count: 1, color })
@@ -371,7 +371,7 @@ export function CategoryDistributionChart({
         <div className="chart-surface" style={{ display: 'flex', alignItems: 'center', gap: '20px', flexWrap: 'wrap' }}>
           <div style={{ position: 'relative', width: '132px', height: '132px', flexShrink: 0, margin: '0 auto' }}>
             <svg viewBox="0 0 132 132" style={{ width: '132px', height: '132px', transform: 'rotate(-90deg)' }}>
-              <circle cx="66" cy="66" r={radius} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="14" />
+              <circle cx="66" cy="66" r={radius} fill="none" stroke="rgba(140, 115, 80, 0.15)" strokeWidth="14" />
               {segments.map(seg => (
                 <circle
                   key={seg.label}
@@ -389,10 +389,10 @@ export function CategoryDistributionChart({
             </svg>
             <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', textAlign: 'center' }}>
               <div>
-                <div className="tabular-nums" style={{ fontFamily: 'var(--font-display)', fontSize: '22px', fontWeight: 800, color: '#f5f5f5', lineHeight: 1 }}>
+                <div className="tabular-nums" style={{ fontFamily: 'var(--font-display)', fontSize: '22px', fontWeight: 800, color: '#3B2F20', lineHeight: 1 }}>
                   {total}
                 </div>
-                <div style={{ fontSize: '10.5px', color: '#a1a1aa', marginTop: '3px' }}>Receipts</div>
+                <div style={{ fontSize: '10.5px', color: '#6E5A3E', marginTop: '3px' }}>Receipts</div>
               </div>
             </div>
           </div>
@@ -404,10 +404,10 @@ export function CategoryDistributionChart({
                 <div key={item.label} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', fontSize: '12px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
                     <span style={{ width: '10px', height: '10px', borderRadius: '3px', background: item.color, flexShrink: 0 }} />
-                    <span style={{ color: '#e4e4e7', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
+                    <span style={{ color: '#4A3C2A', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
                   </div>
-                  <span className="tabular-nums" style={{ color: '#a1a1aa', fontWeight: 600 }}>
-                    {item.count} <span style={{ color: '#71717a' }}>({pct}%)</span>
+                  <span className="tabular-nums" style={{ color: '#6E5A3E', fontWeight: 600 }}>
+                    {item.count} <span style={{ color: '#8C7350' }}>({pct}%)</span>
                   </span>
                 </div>
               )
@@ -453,7 +453,7 @@ export function OcrStatisticsPanel({
       <div className="chart-surface" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '14px' }}>
         <div style={{ position: 'relative', width: '148px', height: '148px' }}>
           <svg viewBox="0 0 148 148" style={{ width: '148px', height: '148px', transform: 'rotate(-90deg)' }}>
-            <circle cx="74" cy="74" r={radius} fill="none" stroke="rgba(255,255,255,0.07)" strokeWidth="13" />
+            <circle cx="74" cy="74" r={radius} fill="none" stroke="rgba(140, 115, 80, 0.18)" strokeWidth="13" />
             <circle
               cx="74"
               cy="74"
@@ -466,18 +466,18 @@ export function OcrStatisticsPanel({
             />
             <defs>
               <linearGradient id="ocrCrimsonGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#ff6b70" />
-                <stop offset="100%" stopColor="#e63946" />
+                <stop offset="0%" stopColor="#8C7350" />
+                <stop offset="100%" stopColor="#C0A24A" />
               </linearGradient>
             </defs>
           </svg>
           <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', textAlign: 'center' }}>
             <div>
-              <div className="tabular-nums" style={{ fontFamily: 'var(--font-display)', fontSize: '26px', fontWeight: 800, color: '#f5f5f5', lineHeight: 1 }}>
+              <div className="tabular-nums" style={{ fontFamily: 'var(--font-display)', fontSize: '26px', fontWeight: 800, color: '#3B2F20', lineHeight: 1 }}>
                 {successRate}%
               </div>
-              <div style={{ fontSize: '11px', color: '#a1a1aa', marginTop: '4px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                <CheckCircle2 size={11} color="#4ade80" /> Extracted
+              <div style={{ fontSize: '11px', color: '#6E5A3E', marginTop: '4px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                <CheckCircle2 size={11} color="#15803d" /> Extracted
               </div>
             </div>
           </div>

@@ -88,6 +88,13 @@ def upgrade_schema(target_engine: Engine = engine) -> None:
                     "REFERENCES categories(id) ON DELETE SET NULL"
                 )
             )
+        if "entity_group_id" not in receipt_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE receipts ADD COLUMN entity_group_id INTEGER "
+                    "REFERENCES entity_groups(id) ON DELETE SET NULL"
+                )
+            )
         if "batch_id" not in receipt_columns:
             connection.execute(
                 text(
@@ -103,6 +110,9 @@ def upgrade_schema(target_engine: Engine = engine) -> None:
             )
         connection.execute(
             text("CREATE INDEX IF NOT EXISTS ix_receipts_category_id ON receipts(category_id)")
+        )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_receipts_entity_group_id ON receipts(entity_group_id)")
         )
         connection.execute(
             text("CREATE INDEX IF NOT EXISTS ix_receipts_batch_id ON receipts(batch_id)")

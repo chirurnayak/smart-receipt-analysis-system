@@ -24,6 +24,7 @@ class User(Base):
         "ExtractionTemplate", back_populates="user", cascade="all, delete-orphan"
     )
     categories = relationship("Category", back_populates="user", cascade="all, delete-orphan")
+    entity_groups = relationship("EntityGroup", back_populates="user", cascade="all, delete-orphan")
 
 
 class Category(Base):
@@ -39,6 +40,29 @@ class Category(Base):
 
     user = relationship("User", back_populates="categories")
     receipts = relationship("Receipt", back_populates="category")
+    entity_groups = relationship("EntityGroup", back_populates="category")
+
+
+class EntityGroup(Base):
+    __tablename__ = "entity_groups"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    category_id: Mapped[int | None] = mapped_column(
+        ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    address: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    is_missing: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    user = relationship("User", back_populates="entity_groups")
+    category = relationship("Category", back_populates="entity_groups")
+    receipts = relationship("Receipt", back_populates="entity_group")
 
 
 class ReceiptBatch(Base):
@@ -73,10 +97,14 @@ class Receipt(Base):
     category_id: Mapped[int | None] = mapped_column(
         ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    entity_group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("entity_groups.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     user = relationship("User", back_populates="receipts")
     batch = relationship("ReceiptBatch", back_populates="receipts")
     category = relationship("Category", back_populates="receipts")
+    entity_group = relationship("EntityGroup", back_populates="receipts")
     transactions = relationship("Transaction", back_populates="receipt")
     extraction = relationship(
         "ReceiptExtraction",
@@ -88,6 +116,14 @@ class Receipt(Base):
     @property
     def category_name(self) -> str | None:
         return self.category.name if self.category else None
+
+    @property
+    def entity_name(self) -> str | None:
+        return self.entity_group.name if self.entity_group else None
+
+    @property
+    def entity_missing(self) -> bool:
+        return bool(self.entity_group.is_missing) if self.entity_group else False
 
 
 class Transaction(Base):

@@ -31,6 +31,7 @@ def _load_receipt_documents(
     db: Session,
     current_user: User,
     category_id: int | None = None,
+    entity_group_id: int | None = None,
     uncategorized: bool = False,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
@@ -52,6 +53,7 @@ def _load_receipt_documents(
         db=db,
         user=current_user,
         category_id=category_id,
+        entity_group_id=entity_group_id,
         uncategorized=uncategorized,
         date_from=date_from,
         date_to=date_to,
@@ -69,7 +71,12 @@ def _load_receipt_documents(
     )
     if receipt_ids:
         query = query.filter(Receipt.id.in_(receipt_ids))
-    receipts = query.options(joinedload(Receipt.category)).order_by(Receipt.upload_date.desc()).limit(5001).all()
+    receipts = (
+        query.options(joinedload(Receipt.category), joinedload(Receipt.entity_group))
+        .order_by(Receipt.upload_date.desc())
+        .limit(5001)
+        .all()
+    )
     if receipt_ids and len(receipts) != len(receipt_ids):
         raise HTTPException(status_code=404, detail="One or more receipts were not found")
     if len(receipts) > 5000:
@@ -115,6 +122,7 @@ def export_receipt_pdf(
         db,
         current_user,
         payload.category_id,
+        payload.entity_group_id,
         payload.uncategorized,
         payload.date_from,
         payload.date_to,
@@ -139,11 +147,11 @@ def export_receipt_pdf(
     try:
         output, warnings = consolidated_category_report_pdf(
             documents,
-            file_items=file_items,
+            file_items=None,
             include_raw_text=payload.include_raw_text,
             date_from=payload.date_from,
             date_to=payload.date_to,
-            append_originals=True,
+            append_originals=False,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -168,6 +176,7 @@ def export_receipt_excel(
         db,
         current_user,
         payload.category_id,
+        payload.entity_group_id,
         payload.uncategorized,
         payload.date_from,
         payload.date_to,
@@ -182,6 +191,8 @@ def export_receipt_excel(
         payload.payment_method,
         payload.product,
         payload.status_filter,
+        require_reviewed=False,
+        require_extraction=False,
     )
     output = receipt_documents_excel(
         documents,
@@ -209,6 +220,7 @@ def export_grouped_temple_pdf(
         db,
         current_user,
         payload.category_id,
+        payload.entity_group_id,
         payload.uncategorized,
         payload.date_from,
         payload.date_to,
@@ -297,9 +309,9 @@ def export_consolidated_pdf(
             ]
             output, _warnings = consolidated_category_report_pdf(
                 documents,
-                file_items=file_items,
+                file_items=None,
                 include_raw_text=payload.include_raw_text,
-                append_originals=True,
+                append_originals=False,
                 report_title=payload.batch_title,
                 batch_id=batch.id,
             )

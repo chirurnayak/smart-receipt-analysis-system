@@ -17,7 +17,6 @@ import {
   UploadCloud,
 } from 'lucide-react'
 import {
-  assignReceiptCategory,
   generateGroupedBatchPdf,
   getErrorMessage,
   getReceiptBatch,
@@ -278,6 +277,11 @@ function BulkUploadPanel({
 
   async function processQueue(selectedItems = queue.filter(item => item.status === 'pending' || item.status === 'failed')) {
     if (!selectedItems.length || processing) return
+    const itemsNeedingUpload = selectedItems.filter(item => item.receiptId === null)
+    if (itemsNeedingUpload.length > 0 && categories.length > 0 && selectedCategoryId === null) {
+      setError('Please select one category for this batch before processing.')
+      return
+    }
     setProcessing(true)
     setError('')
     let batchId = activeBatchId
@@ -286,7 +290,6 @@ function BulkUploadPanel({
     queue.forEach(item => {
       if (item.receiptId !== null) itemIdByReceiptId.set(item.receiptId, item.id)
     })
-    const itemsNeedingUpload = selectedItems.filter(item => item.receiptId === null)
     try {
       if (itemsNeedingUpload.length > 0) {
         setStage(0)
@@ -445,20 +448,6 @@ function BulkUploadPanel({
     )))
   }
 
-  async function handleCategoryChange(item: QueueItem, rawCategoryId: string) {
-    if (item.receiptId === null) return
-    const nextCategoryId = rawCategoryId ? Number(rawCategoryId) : null
-    try {
-      await assignReceiptCategory(item.receiptId, nextCategoryId)
-      setQueue(current => current.map(row => (
-        row.id === item.id ? { ...row, categoryId: nextCategoryId } : row
-      )))
-      onProcessed()
-    } catch (requestError) {
-      setError(getErrorMessage(requestError, 'Could not assign receipt category.'))
-    }
-  }
-
   async function saveItemExtraction(item: QueueItem): Promise<boolean> {
     if (item.receiptId === null) return false
     setQueue(current => current.map(row => (
@@ -607,14 +596,14 @@ function BulkUploadPanel({
           </select>
         </label>
         <label className="engine-choice">
-          Receipt category
+          Batch category *
           <select
             aria-label="Receipt category before upload"
             value={selectedCategoryId ?? ''}
             disabled={processing}
             onChange={event => setSelectedCategoryId(event.target.value ? Number(event.target.value) : null)}
           >
-            <option value="">Uncategorized (default template)</option>
+            <option value="">Select a category for this batch…</option>
             {categories.map(category => (
               <option key={category.id} value={category.id}>{category.name}</option>
             ))}
@@ -651,7 +640,7 @@ function BulkUploadPanel({
         )
       })()}
 
-      <div style={{ display: 'grid', gap: '8px', marginTop: '14px', padding: '14px', borderRadius: '12px', background: '#18181c', border: '1px solid rgba(255,255,255,0.07)' }}>
+      <div style={{ display: 'grid', gap: '8px', marginTop: '14px', padding: '14px', borderRadius: '12px', background: '#E6E2D0', border: '1px solid rgba(140, 115, 80, 0.18)' }}>
         <label className="cloud-consent" style={{ margin: 0 }}>
           <input
             type="checkbox"
@@ -659,7 +648,7 @@ function BulkUploadPanel({
             disabled={processing || preferenceSaving}
             onChange={event => void onGeminiOcrPreferenceChange(event.target.checked)}
           />
-          <Sparkles size={15} color="#ff6b70" />
+          <Sparkles size={15} color="#8C7350" />
           <span>Enable automatic Gemini cloud OCR</span>
         </label>
         <p className="notice" style={{ margin: 0 }}>
@@ -673,7 +662,7 @@ function BulkUploadPanel({
         <>
           <div className="batch-progress" role="status" aria-live="polite">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-              <strong style={{ color: '#f5f5f5', fontSize: '13px' }}>
+              <strong style={{ color: '#3B2F20', fontSize: '13px' }}>
                 {stage >= 0 ? PROCESSING_STAGES[stage] : 'Batch ready for processing'}
               </strong>
               {reportAvailable && (
@@ -732,19 +721,6 @@ function BulkUploadPanel({
                       {item.error && <small className="danger-text">{item.error}</small>}
                       {item.savedMessage && <small className="saved-text">{item.savedMessage}</small>}
                     </div>
-                    {item.receiptId !== null && (
-                      <select
-                        className="filter-input"
-                        aria-label={`Category for ${item.file.name}`}
-                        value={item.categoryId ?? ''}
-                        onChange={event => void handleCategoryChange(item, event.target.value)}
-                      >
-                        <option value="">Uncategorized</option>
-                        {categories.map(category => (
-                          <option key={category.id} value={category.id}>{category.name}</option>
-                        ))}
-                      </select>
-                    )}
                     <div className="row-actions">
                       {(item.status === 'completed' || (item.result && item.fields.length > 0)) && (
                         <button className="secondary-button" style={{ padding: '6px 10px', fontSize: '11.5px' }} type="button" onClick={() => toggleExpanded(item.id)}>

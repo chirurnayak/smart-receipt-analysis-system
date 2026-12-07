@@ -37,6 +37,7 @@ from ..services.category_fields import (
     parse_category_fields_json,
     sync_extraction_summary_columns,
 )
+from ..services.entity_service import assign_receipt_entity_group
 from ..services.extraction_service import (
     DEFAULT_FIELDS,
     extract_configured_fields,
@@ -558,8 +559,11 @@ def _process_receipt(
     extraction.engine = result_engine
     extraction.status = "needs_review"
     extraction.fields_json = json.dumps(fields, ensure_ascii=False)
-    extraction.warnings_json = json.dumps(warnings, ensure_ascii=False)
     sync_extraction_summary_columns(extraction, fields)
+    entity_group = assign_receipt_entity_group(db, current_user.id, receipt, fields)
+    if entity_group.is_missing and not any("Unknown Entity" in w for w in warnings):
+        warnings.append("Entity name could not be identified; grouped under 'Unknown Entity' for manual review.")
+    extraction.warnings_json = json.dumps(warnings, ensure_ascii=False)
     extraction.items.clear()
     for position, item in enumerate(items):
         extraction.items.append(ReceiptLineItem(position=position, **item))
@@ -831,6 +835,7 @@ def save_receipt_extraction(
     extraction.fields_json = json.dumps(field_values, ensure_ascii=False)
     extraction.status = "reviewed"
     sync_extraction_summary_columns(extraction, field_values)
+    assign_receipt_entity_group(db, current_user.id, receipt, field_values)
     extraction.items.clear()
     for position, item in enumerate(payload.items):
         extraction.items.append(

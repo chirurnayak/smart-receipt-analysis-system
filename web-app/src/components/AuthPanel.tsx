@@ -52,7 +52,7 @@ function AuthPanel({ onAuthenticated }: AuthPanelProps) {
         {isRegistering && (
           <label className="form-field">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <UserIcon size={13} color="#a1a1aa" /> Full Name
+              <UserIcon size={13} color="#6E5A3E" /> Full Name
             </span>
             <input
               autoComplete="name"
@@ -66,7 +66,7 @@ function AuthPanel({ onAuthenticated }: AuthPanelProps) {
         )}
         <label className="form-field">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <Mail size={13} color="#a1a1aa" /> Email Address
+            <Mail size={13} color="#6E5A3E" /> Email Address
           </span>
           <input
             type="email"
@@ -79,7 +79,7 @@ function AuthPanel({ onAuthenticated }: AuthPanelProps) {
         </label>
         <label className="form-field">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <Lock size={13} color="#a1a1aa" /> Password
+            <Lock size={13} color="#6E5A3E" /> Password
           </span>
           <input
             type="password"
@@ -98,8 +98,8 @@ function AuthPanel({ onAuthenticated }: AuthPanelProps) {
           {!loading && <ArrowRight size={15} />}
         </button>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', marginTop: '16px', fontSize: '11px', color: '#71717a' }}>
-          <ShieldCheck size={13} color="#4ade80" />
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', marginTop: '16px', fontSize: '11px', color: '#8C7350' }}>
+          <ShieldCheck size={13} color="#15803d" />
           <span>Protected workspace session</span>
         </div>
 

@@ -9,14 +9,24 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from ..auth import get_current_user
 from ..database import BACKEND_DIR, get_db
-from ..models import Category, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
-from ..schemas import ReceiptBatchSummary, ReceiptCategoryUpdate, ReceiptFilterSummary, ReceiptOut
+from ..models import Category, EntityGroup, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
+from ..schemas import (
+    CategoryHierarchyNode,
+    EntityGroupHierarchyNode,
+    ReceiptBatchSummary,
+    ReceiptCategoryUpdate,
+    ReceiptEntityUpdate,
+    ReceiptFilterSummary,
+    ReceiptHierarchyOut,
+    ReceiptOut,
+)
 from ..services.category_fields import sync_extraction_summary_columns
 from ..services.document_service import combine_documents_to_pdf
+from ..services.entity_service import assign_receipt_entity_group, update_receipt_entity_name
 
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
@@ -213,6 +223,7 @@ def filter_receipts_query(
     db: Session,
     user: User,
     category_id: int | None = None,
+    entity_group_id: int | None = None,
     uncategorized: bool = False,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
@@ -243,6 +254,11 @@ def filter_receipts_query(
         query = query.filter(Receipt.category_id == category_id)
     elif uncategorized:
         query = query.filter(Receipt.category_id.is_(None))
+    if entity_group_id is not None:
+        entity_group = db.get(EntityGroup, entity_group_id)
+        if entity_group is None or entity_group.user_id != user.id:
+            raise HTTPException(status_code=404, detail="Entity group not found")
+        query = query.filter(Receipt.entity_group_id == entity_group_id)
     if status_filter:
         query = query.filter(Receipt.processing_status == status_filter)
     if month is not None and not 1 <= month <= 12:
@@ -422,6 +438,7 @@ def filter_receipts_query(
 @router.get("", response_model=list[ReceiptOut])
 def list_receipts(
     category_id: int | None = Query(default=None, gt=0),
+    entity_group_id: int | None = Query(default=None, gt=0),
     uncategorized: bool = False,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
@@ -443,6 +460,7 @@ def list_receipts(
         db=db,
         user=current_user,
         category_id=category_id,
+        entity_group_id=entity_group_id,
         uncategorized=uncategorized,
         date_from=date_from,
         date_to=date_to,
@@ -458,7 +476,122 @@ def list_receipts(
         product=product,
         status_filter=status_filter,
     )
-    return query.order_by(Receipt.upload_date.desc()).all()
+    return (
+        query.options(joinedload(Receipt.category), joinedload(Receipt.entity_group))
+        .order_by(Receipt.upload_date.desc())
+        .all()
+    )
+
+
+@router.get("/hierarchy", response_model=ReceiptHierarchyOut)
+def get_receipt_hierarchy(
+    category_id: int | None = Query(default=None, gt=0),
+    entity_group_id: int | None = Query(default=None, gt=0),
+    uncategorized: bool = False,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    amount: Decimal | None = Query(default=None, ge=0),
+    amount_min: Decimal | None = Query(default=None, ge=0),
+    amount_max: Decimal | None = Query(default=None, ge=0),
+    merchant: str | None = None,
+    donor: str | None = None,
+    receipt_number: str | None = None,
+    payment_method: str | None = None,
+    product: str | None = None,
+    status_filter: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    receipts = (
+        filter_receipts_query(
+            db=db,
+            user=current_user,
+            category_id=category_id,
+            entity_group_id=entity_group_id,
+            uncategorized=uncategorized,
+            date_from=date_from,
+            date_to=date_to,
+            month=month,
+            year=year,
+            amount=amount,
+            amount_min=amount_min,
+            amount_max=amount_max,
+            merchant=merchant,
+            donor=donor,
+            receipt_number=receipt_number,
+            payment_method=payment_method,
+            product=product,
+            status_filter=status_filter,
+        )
+        .options(joinedload(Receipt.category), joinedload(Receipt.entity_group))
+        .order_by(Receipt.upload_date.desc())
+        .all()
+    )
+
+    cat_buckets: dict[int | None, dict] = {}
+    for receipt in receipts:
+        cid = receipt.category_id
+        if cid not in cat_buckets:
+            cat_buckets[cid] = {
+                "category_id": cid,
+                "category_name": receipt.category.name if receipt.category else "Uncategorized",
+                "color": receipt.category.color if receipt.category else "#64748b",
+                "entities": {},
+                "receipt_count": 0,
+            }
+        cat_bucket = cat_buckets[cid]
+        cat_bucket["receipt_count"] += 1
+
+        eid = receipt.entity_group_id
+        if eid not in cat_bucket["entities"]:
+            if receipt.entity_group is not None:
+                e_name = receipt.entity_group.name
+                e_addr = receipt.entity_group.address
+                e_missing = bool(receipt.entity_group.is_missing)
+            else:
+                e_name = "Pending OCR / Unassigned"
+                e_addr = None
+                e_missing = receipt.processing_status == "processed"
+            cat_bucket["entities"][eid] = {
+                "entity_group_id": eid,
+                "entity_name": e_name,
+                "address": e_addr,
+                "is_missing": e_missing,
+                "receipts": [],
+            }
+        cat_bucket["entities"][eid]["receipts"].append(receipt)
+
+    category_nodes: list[CategoryHierarchyNode] = []
+    for cid, cdata in sorted(
+        cat_buckets.items(),
+        key=lambda item: (item[0] is None, item[1]["category_name"].casefold()),
+    ):
+        entity_nodes = [
+            EntityGroupHierarchyNode(
+                entity_group_id=edata["entity_group_id"],
+                entity_name=edata["entity_name"],
+                address=edata["address"],
+                is_missing=edata["is_missing"],
+                receipt_count=len(edata["receipts"]),
+                receipts=edata["receipts"],
+            )
+            for eid, edata in sorted(
+                cdata["entities"].items(),
+                key=lambda item: (item[1]["is_missing"], item[0] is None, item[1]["entity_name"].casefold()),
+            )
+        ]
+        category_nodes.append(
+            CategoryHierarchyNode(
+                category_id=cdata["category_id"],
+                category_name=cdata["category_name"],
+                color=cdata["color"],
+                receipt_count=cdata["receipt_count"],
+                entities=entity_nodes,
+            )
+        )
+    return ReceiptHierarchyOut(total_receipts=len(receipts), categories=category_nodes)
 
 
 @router.get("/filter-summary", response_model=ReceiptFilterSummary)
@@ -612,6 +745,30 @@ def assign_receipt_category(
         if category is None or category.user_id != current_user.id:
             raise HTTPException(status_code=404, detail="Category not found")
     receipt.category_id = payload.category_id
+    db.flush()
+    if receipt.extraction is not None:
+        try:
+            fields = json.loads(receipt.extraction.fields_json or "[]")
+        except (TypeError, ValueError):
+            fields = []
+        assign_receipt_entity_group(db, current_user.id, receipt, fields)
+    if receipt.batch is not None:
+        receipt.batch.report_pdf_path = None
+        receipt.batch.report_title = None
+    db.commit()
+    db.refresh(receipt)
+    return receipt
+
+
+@router.patch("/{receipt_id}/entity", response_model=ReceiptOut)
+def update_receipt_entity(
+    receipt_id: int,
+    payload: ReceiptEntityUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    receipt = owned_receipt(receipt_id, db, current_user)
+    update_receipt_entity_name(db, current_user.id, receipt, payload.entity_name)
     if receipt.batch is not None:
         receipt.batch.report_pdf_path = None
         receipt.batch.report_title = None

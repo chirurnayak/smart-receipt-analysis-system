@@ -222,12 +222,11 @@
     <table>
       <thead>
         <tr>
-          <th style="width: 7%;">Sl. No.</th>
-          <th style="width: 13%;">Receipt No.</th>
-          <th style="width: 12%;">Date</th>
-          <th style="width: 23%;">Donor Name</th>
-          <th style="width: 30%;">Amount in Words</th>
-          <th class="num" style="width: 15%;">Amount</th>
+          <th style="width: 8%;">Sl. No.</th>
+          <th style="width: 16%;">Receipt No.</th>
+          <th style="width: 14%;">Date</th>
+          <th style="width: 42%;">Donor Name</th>
+          <th class="num" style="width: 20%;">Amount</th>
         </tr>
       </thead>
       <tbody>
@@ -237,7 +236,6 @@
           <td>{{ row.receipt_no }}</td>
           <td>{{ row.date }}</td>
           <td>{{ row.donor }}</td>
-          <td>{{ row.amount_words }}</td>
           <td class="num">{{ row.amount_text }}</td>
         </tr>
         {% endfor %}
@@ -327,13 +325,6 @@
   <div class="overall-summary">
     Overall Summary: {{ total_receipts }} receipt(s) across {{ groups|length }} group(s) · Combined Total: {{ overall_total_text }}
   </div>
-  {% endif %}
-
-  {% if has_appendix %}
-  <section class="appendix-cover">
-    <h1>Appendix: Original Receipt Documents</h1>
-    <p class="meta">Original uploaded images and PDFs are appended below in selection order.</p>
-  </section>
   {% endif %}
 </body>
 </html>

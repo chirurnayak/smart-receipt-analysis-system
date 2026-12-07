@@ -1,22 +1,29 @@
-import { useState, type FormEvent } from 'react'
-import { ArrowDown, ArrowUp, Edit3, Plus, Save, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
+import { useMemo, useState, type FormEvent } from 'react'
+import { ArrowDown, ArrowUp, Edit3, FolderOpen, Plus, Save, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
 import {
   createCategory,
   deleteCategory,
+  downloadReceiptPdfs,
   getCategoryFieldPreset,
   getErrorMessage,
   updateCategory,
   updateCategoryFields,
   type CategoryFieldDefinition,
+  type Receipt,
   type ReceiptCategory,
 } from '../services/backend'
+import ReceiptHierarchyView from './ReceiptHierarchyView'
 
 interface CategoriesPanelProps {
   categories: ReceiptCategory[]
+  receipts?: Receipt[]
   onChanged: () => void
+  onReviewReceipt?: (receiptId: number) => void
+  onDownloadReceipt?: (receipt: Receipt) => void
+  onDeleteReceipt?: (receipt: Receipt) => void
 }
 
-const EMPTY_CATEGORY = { name: '', description: '', color: '#e63946' }
+const EMPTY_CATEGORY = { name: '', description: '', color: '#C0A24A' }
 
 function toFieldKey(label: string, existingKeys: Set<string>): string {
   const base = label
@@ -31,10 +38,20 @@ function toFieldKey(label: string, existingKeys: Set<string>): string {
   return `${normalizedBase}_${suffix}`
 }
 
-function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
+function CategoriesPanel({
+  categories,
+  receipts = [],
+  onChanged,
+  onReviewReceipt,
+  onDownloadReceipt,
+  onDeleteReceipt,
+}: CategoriesPanelProps) {
   const [form, setForm] = useState(EMPTY_CATEGORY)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [configuringCategoryId, setConfiguringCategoryId] = useState<number | null>(null)
+  const [activeFolderCategoryId, setActiveFolderCategoryId] = useState<number | null>(null)
+  const [selectedFolderReceiptIds, setSelectedFolderReceiptIds] = useState<number[]>([])
+  const [exportingFolder, setExportingFolder] = useState('')
   const [fieldDrafts, setFieldDrafts] = useState<CategoryFieldDefinition[]>([])
   const [newFieldLabel, setNewFieldLabel] = useState('')
   const [newFieldType, setNewFieldType] = useState<CategoryFieldDefinition['data_type']>('text')
@@ -42,6 +59,21 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
   const [busy, setBusy] = useState(false)
   const [fieldNotice, setFieldNotice] = useState('')
   const [error, setError] = useState('')
+
+  const receiptCountByCategory = useMemo(() => {
+    const counts = new Map<number, number>()
+    for (const r of receipts) {
+      if (r.category_id !== null) {
+        counts.set(r.category_id, (counts.get(r.category_id) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [receipts])
+
+  const folderReceipts = useMemo(() => {
+    if (activeFolderCategoryId === null) return receipts
+    return receipts.filter(r => r.category_id === activeFolderCategoryId)
+  }, [receipts, activeFolderCategoryId])
 
   function startEditing(category: ReceiptCategory) {
     setEditingId(category.id)
@@ -240,28 +272,115 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
       </form>
 
       <div className="category-list">
-        {categories.map(category => (
-          <article className="category-card" key={category.id}>
-            <span className="category-swatch" style={{ backgroundColor: category.color }} />
-            <div>
-              <strong>{category.name}</strong>
-              <p>{category.description || 'No description'} · {(category.fields || []).length} configured field(s)</p>
-            </div>
-            <div className="row-actions">
-              <button className="secondary-button" style={{ padding: '7px 11px', fontSize: '11.5px' }} type="button" disabled={busy} onClick={() => openFieldConfigurator(category)}>
-                <SlidersHorizontal size={13} /> Configure Fields
-              </button>
-              <button className="text-button" type="button" disabled={busy} onClick={() => startEditing(category)}>
-                <Edit3 size={13} /> Edit
-              </button>
-              <button className="text-button danger-text" type="button" disabled={busy} onClick={() => void removeCategory(category)}>
-                <Trash2 size={13} /> Delete
-              </button>
-            </div>
-          </article>
-        ))}
+        {categories.map(category => {
+          const folderCount = receiptCountByCategory.get(category.id) ?? 0
+          const isFolderOpen = activeFolderCategoryId === category.id
+          return (
+            <article className="category-card" key={category.id}>
+              <span className="category-swatch" style={{ backgroundColor: category.color }} />
+              <div>
+                <strong>{category.name}</strong>
+                <p>
+                  {category.description || 'No description'} · {(category.fields || []).length} configured field(s) · {folderCount} receipt(s)
+                </p>
+              </div>
+              <div className="row-actions">
+                <button
+                  className={isFolderOpen ? 'primary-button' : 'secondary-button'}
+                  style={{ padding: '7px 11px', fontSize: '11.5px' }}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setActiveFolderCategoryId(isFolderOpen ? null : category.id)}
+                >
+                  <FolderOpen size={13} /> {isFolderOpen ? 'Close Folder' : `Open Folder (${folderCount})`}
+                </button>
+                <button className="secondary-button" style={{ padding: '7px 11px', fontSize: '11.5px' }} type="button" disabled={busy} onClick={() => openFieldConfigurator(category)}>
+                  <SlidersHorizontal size={13} /> Configure Fields
+                </button>
+                <button className="text-button" type="button" disabled={busy} onClick={() => startEditing(category)}>
+                  <Edit3 size={13} /> Edit
+                </button>
+                <button className="text-button danger-text" type="button" disabled={busy} onClick={() => void removeCategory(category)}>
+                  <Trash2 size={13} /> Delete
+                </button>
+              </div>
+            </article>
+          )
+        })}
         {categories.length === 0 && <div className="empty-state">No categories yet. Add one above (e.g. Temple, Shopping, Restaurant).</div>}
       </div>
+
+      {activeFolderCategoryId !== null && (
+        <div className="category-fields-editor" style={{ marginTop: '18px' }}>
+          <div className="section-heading">
+            <div>
+              <h3>
+                {categories.find(c => c.id === activeFolderCategoryId)?.name ?? 'Category'} Folder
+              </h3>
+              <p>Receipts organized by entity under this category.</p>
+            </div>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => setActiveFolderCategoryId(null)}
+            >
+              <X size={14} /> Close Folder
+            </button>
+          </div>
+          {folderReceipts.length > 0 ? (
+            <ReceiptHierarchyView
+              receipts={folderReceipts}
+              categories={categories}
+              selectedReceiptIds={selectedFolderReceiptIds}
+              actionLoading={exportingFolder}
+              onToggleReceipt={(rid, checked) =>
+                setSelectedFolderReceiptIds(cur =>
+                  checked ? (cur.includes(rid) ? cur : [...cur, rid]) : cur.filter(id => id !== rid),
+                )
+              }
+              onToggleMany={(rids, checked) =>
+                setSelectedFolderReceiptIds(cur =>
+                  checked
+                    ? Array.from(new Set([...cur, ...rids]))
+                    : cur.filter(id => !rids.includes(id)),
+                )
+              }
+              onReviewReceipt={rid => onReviewReceipt?.(rid)}
+              onDownloadReceipt={receipt => onDownloadReceipt?.(receipt)}
+              onDeleteReceipt={receipt => onDeleteReceipt?.(receipt)}
+              onExportEntityPdf={async receiptIds => {
+                setExportingFolder('export-pdf')
+                setError('')
+                try {
+                  await downloadReceiptPdfs(receiptIds, false, {})
+                } catch (requestError) {
+                  setError(getErrorMessage(requestError, 'Could not export entity PDF.'))
+                } finally {
+                  setExportingFolder('')
+                }
+              }}
+              onExportCategoryPdf={async (categoryId, _name, receiptIds) => {
+                setExportingFolder('export-pdf')
+                setError('')
+                try {
+                  if (categoryId !== null) {
+                    await downloadReceiptPdfs([], false, { category_id: categoryId })
+                  } else {
+                    await downloadReceiptPdfs(receiptIds, false, {})
+                  }
+                } catch (requestError) {
+                  setError(getErrorMessage(requestError, 'Could not export category PDF.'))
+                } finally {
+                  setExportingFolder('')
+                }
+              }}
+              onEntityUpdated={onChanged}
+            />
+          ) : (
+            <div className="empty-state">No receipts uploaded in this category yet.</div>
+          )}
+        </div>
+      )}
 
       {configuringCategory && (
         <div className="category-fields-editor">
@@ -321,7 +440,7 @@ function CategoriesPanel({ categories, onChanged }: CategoriesPanelProps) {
                         onChange={event => updateFieldAt(index, { label: event.target.value })}
                       />
                     </td>
-                    <td><code style={{ color: '#ff6b70', fontSize: '11.5px' }}>{field.key}</code></td>
+                    <td><code style={{ color: '#8C7350', fontSize: '11.5px' }}>{field.key}</code></td>
                     <td>
                       <select
                         value={field.data_type}
