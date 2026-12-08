@@ -2352,3 +2352,98 @@ input[type='checkbox'] {
   align-items: center;
   gap: 6px;
 }
+
+.camera-capture-panel {
+  display: grid;
+  gap: 12px;
+  margin: 14px 0;
+  padding: 16px;
+  border-radius: 12px;
+  background: #EFE9DA;
+  border: 1px solid rgba(140, 115, 80, 0.24);
+}
+
+.camera-capture-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.camera-capture-header strong {
+  color: #3B2F20;
+  font-size: 13.5px;
+}
+
+.camera-preview-frame {
+  position: relative;
+  width: 100%;
+  max-width: 560px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #2C2318;
+  border: 1px solid rgba(140, 115, 80, 0.28);
+}
+
+.camera-preview-frame video {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: cover;
+}
+
+.camera-loading-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(59, 47, 32, 0.65);
+  color: #F8F1E9;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.camera-capture-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.camera-captures-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(140, 115, 80, 0.16);
+}
+
+.camera-capture-thumb {
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #F8F1E9;
+  border: 1px solid rgba(140, 115, 80, 0.22);
+  width: 132px;
+}
+
+.camera-capture-thumb.retaking {
+  border-color: #C0A24A;
+  box-shadow: 0 0 0 2px rgba(192, 162, 74, 0.25);
+}
+
+.camera-capture-thumb img {
+  width: 100%;
+  height: 84px;
+  object-fit: cover;
+  border-radius: 6px;
+}
+
+.camera-thumb-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+}

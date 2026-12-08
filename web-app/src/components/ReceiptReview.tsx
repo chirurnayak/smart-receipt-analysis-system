@@ -7,7 +7,6 @@ import {
   FileSpreadsheet,
   FileText,
   RotateCw,
-  Save,
   ScanSearch,
   ZoomIn,
   ZoomOut,
@@ -20,7 +19,6 @@ import {
   getReceiptExtraction,
   getReceiptPreview,
   scanReceipt,
-  saveReceiptExtraction,
   type ExtractedField,
   type OcrLanguage,
   type OcrResult,
@@ -54,6 +52,11 @@ function inferFieldSection(key: string, label: string): string {
     return 'additional_information'
   }
   return 'other_extracted_information'
+}
+
+function hasExtractedValue(value: string | number | null | undefined): boolean {
+  if (value === null || value === undefined) return false
+  return String(value).trim().length > 0
 }
 
 function toDateInputValue(value: string | null): string {
@@ -95,6 +98,7 @@ export default function ReceiptReview({
   const [language, setLanguage] = useState<OcrLanguage>('eng+kan')
   const [result, setResult] = useState<OcrResult | null>(null)
   const [fields, setFields] = useState<ExtractedField[]>([])
+  const [visibleFieldKeys, setVisibleFieldKeys] = useState<Set<string>>(() => new Set())
   const [items, setItems] = useState<ReceiptLineItem[]>([])
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [zoom, setZoom] = useState(1)
@@ -134,6 +138,13 @@ export default function ReceiptReview({
         if (active) {
           setResult(existing)
           setFields(existing.fields)
+          setVisibleFieldKeys(
+            new Set(
+              existing.fields
+                .filter(field => hasExtractedValue(field.value))
+                .map(field => field.key),
+            ),
+          )
           setItems(existing.items)
         }
       } catch (requestError) {
@@ -159,39 +170,18 @@ export default function ReceiptReview({
       const data = await scanReceipt(receiptId, language)
       setResult(data)
       setFields(data.fields)
+      setVisibleFieldKeys(
+        new Set(
+          data.fields
+            .filter(field => hasExtractedValue(field.value))
+            .map(field => field.key),
+        ),
+      )
       setItems(data.items)
       setNotice('OCR extraction completed.')
       onSaved()
     } catch (requestError) {
       setError(getErrorMessage(requestError, 'OCR processing failed.'))
-    } finally {
-      setWorking('')
-    }
-  }
-
-  async function saveCorrections() {
-    if (receiptId === null || !result) return
-    setWorking('save')
-    setError('')
-    setNotice('')
-    try {
-      const payloadFields = fields.map(field => ({
-        ...field,
-        value: field.value?.trim() || null,
-        confidence: field.value?.trim() ? field.confidence : ('not_found' as const),
-      }))
-      const saved = await saveReceiptExtraction(receiptId, {
-        template_id: result.template_id ?? null,
-        fields: payloadFields,
-        items,
-      })
-      setResult(saved)
-      setFields(saved.fields)
-      setItems(saved.items)
-      setNotice('Corrected extraction saved.')
-      onSaved()
-    } catch (requestError) {
-      setError(getErrorMessage(requestError, 'Could not save corrections.'))
     } finally {
       setWorking('')
     }
@@ -280,6 +270,11 @@ export default function ReceiptReview({
     }
   }
 
+  const visibleFields = useMemo(
+    () => fields.filter(field => visibleFieldKeys.has(field.key)),
+    [fields, visibleFieldKeys],
+  )
+
   if (receipts.length === 0) {
     return (
       <section className="panel empty-state">
@@ -288,9 +283,9 @@ export default function ReceiptReview({
     )
   }
 
-  const uncertainCount = fields.filter(field => field.confidence === 'review').length
-  const missingCount = fields.filter(field => field.confidence === 'not_found').length
-  const verifiedCount = fields.filter(
+  const uncertainCount = visibleFields.filter(field => field.confidence === 'review').length
+  const missingCount = visibleFields.filter(field => field.confidence === 'not_found').length
+  const verifiedCount = visibleFields.filter(
     field => field.confidence === 'high' || field.confidence === 'manual',
   ).length
 
@@ -346,6 +341,7 @@ export default function ReceiptReview({
                   setPreviewUrl(null)
                   setResult(null)
                   setFields([])
+                  setVisibleFieldKeys(new Set())
                   setItems([])
                   setZoom(1)
                   setRotation(0)
@@ -466,7 +462,6 @@ export default function ReceiptReview({
                 <span className="status-badge verified"><CheckCircle2 size={12} /> {verifiedCount} Verified / High</span>
                 {uncertainCount > 0 && <span className="status-badge pending">{uncertainCount} Needs review</span>}
                 {missingCount > 0 && <span className="status-badge failed">{missingCount} Missing</span>}
-                {result.engine && <span className="period-tag">Engine: {result.engine}</span>}
               </div>
 
               {result.warnings.map((warning, index) => (
@@ -474,10 +469,10 @@ export default function ReceiptReview({
               ))}
               {result.message && <p className="notice">{result.message}</p>}
 
-              {fields.length > 0 ? (
+              {visibleFields.length > 0 ? (
                 <div>
                   {EXTRACTION_SECTIONS.map(section => {
-                    const sectionFields = fields.filter(field => {
+                    const sectionFields = visibleFields.filter(field => {
                       const resolved =
                         field.section && VALID_SECTIONS.has(field.section)
                           ? field.section
@@ -594,9 +589,6 @@ export default function ReceiptReview({
                   </button>
                   <button className="secondary-button" type="button" onClick={() => void downloadPdf()} disabled={working !== ''}>
                     <FileText size={14} /> {working === 'pdf' ? 'Generating PDF...' : 'Download PDF'}
-                  </button>
-                  <button className="primary-button" type="button" onClick={() => void saveCorrections()} disabled={working !== ''}>
-                    <Save size={14} /> {working === 'save' ? 'Saving...' : 'Save corrections'}
                   </button>
                 </div>
               </div>

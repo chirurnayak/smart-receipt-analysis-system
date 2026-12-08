@@ -7,14 +7,14 @@ import {
   ExternalLink,
   FileDown,
   FileText,
-  FolderOpen,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
-  Sparkles,
   Trash2,
   UploadCloud,
+  X,
 } from 'lucide-react'
 import {
   generateGroupedBatchPdf,
@@ -27,7 +27,6 @@ import {
   scanReceiptBatch,
   uploadReceiptsBulk,
   type ExtractedField,
-  type ExtractionTemplate,
   type OcrResult,
   type ReceiptBatchSummary,
   type ReceiptCategory,
@@ -40,6 +39,7 @@ interface QueueItem {
   id: string
   file: File
   previewUrl: string | null
+  source?: 'file' | 'camera'
   status: UploadStatus
   progress: number
   error: string
@@ -58,7 +58,6 @@ interface QueueItem {
 interface BulkUploadPanelProps {
   categories?: ReceiptCategory[]
   geminiOcrEnabled: boolean
-  preferenceSaving: boolean
   onGeminiOcrPreferenceChange: (enabled: boolean) => Promise<void>
   onProcessed: () => void
   onReviewReceipt: (receiptId: number) => void
@@ -111,15 +110,13 @@ function findFieldValue(fields: ExtractedField[], ...keys: string[]): string {
 function BulkUploadPanel({
   categories = [],
   geminiOcrEnabled,
-  preferenceSaving,
   onGeminiOcrPreferenceChange,
   onProcessed,
   onReviewReceipt,
 }: BulkUploadPanelProps) {
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [batchHistory, setBatchHistory] = useState<ReceiptBatchSummary[]>([])
-  const [templates, setTemplates] = useState<ExtractionTemplate[]>([])
-  const [templateId, setTemplateId] = useState('')
+  const [defaultTemplateId, setDefaultTemplateId] = useState<number | null>(null)
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null)
   const [activeBatchId, setActiveBatchId] = useState<string | null>(null)
   const [stage, setStage] = useState<number>(-1)
@@ -130,8 +127,17 @@ function BulkUploadPanel({
   const [includeRawText, setIncludeRawText] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [error, setError] = useState('')
+  const [cameraOpen, setCameraOpen] = useState(false)
+  const [cameraStarting, setCameraStarting] = useState(false)
+  const [cameraError, setCameraError] = useState('')
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment')
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([])
+  const [activeDeviceIndex, setActiveDeviceIndex] = useState(0)
+  const [retakeItemId, setRetakeItemId] = useState<string | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
-  const cameraInput = useRef<HTMLInputElement>(null)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const cameraSeqRef = useRef(0)
   const queueRef = useRef<QueueItem[]>([])
 
   const restoreBatch = useCallback(async (batchId: string) => {
@@ -183,16 +189,21 @@ function BulkUploadPanel({
     listExtractionTemplates()
       .then(data => {
         if (!active) return
-        setTemplates(data)
-        if (data.length) setTemplateId(String(data[0].id))
+        if (data.length) setDefaultTemplateId(data[0].id)
       })
-      .catch(requestError => {
-        if (active) setError(getErrorMessage(requestError, 'Could not load extraction templates.'))
+      .catch(() => {
+        // Default Receipt extraction fallback is handled by the backend when template_id is omitted.
       })
     return () => {
       active = false
     }
   }, [])
+
+  useEffect(() => {
+    if (!geminiOcrEnabled) {
+      void onGeminiOcrPreferenceChange(true)
+    }
+  }, [geminiOcrEnabled, onGeminiOcrPreferenceChange])
 
   useEffect(() => {
     void refreshBatchHistory()
@@ -206,13 +217,168 @@ function BulkUploadPanel({
     queueRef.current = queue
   }, [queue])
 
+  const stopCameraStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(track => track.stop())
+      streamRef.current = null
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null
+    }
+  }, [])
+
   useEffect(() => () => {
+    stopCameraStream()
     queueRef.current.forEach(item => {
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
     })
-  }, [])
+  }, [stopCameraStream])
 
-  function addFiles(files: FileList | File[]) {
+  useEffect(() => {
+    if (cameraOpen && videoRef.current && streamRef.current && videoRef.current.srcObject !== streamRef.current) {
+      videoRef.current.srcObject = streamRef.current
+      void videoRef.current.play().catch(() => undefined)
+    }
+  }, [cameraOpen, cameraStarting])
+
+  function describeCameraError(err: unknown): string {
+    if (err instanceof DOMException) {
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        return 'Camera permission was denied. Please allow camera access in your browser settings and try again.'
+      }
+      if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+        return 'No camera was detected on this device. Connect a webcam or upload files via drag-and-drop.'
+      }
+      if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
+        return 'Your camera is currently in use by another application. Close the other app and try again.'
+      }
+      if (err.name === 'SecurityError') {
+        return 'Camera access requires a secure connection (HTTPS or localhost).'
+      }
+    }
+    return 'Unable to access the camera. Please check browser permissions and try again.'
+  }
+
+  async function startCamera(options?: { preferredFacing?: 'environment' | 'user'; deviceId?: string }) {
+    setCameraOpen(true)
+    setCameraError('')
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError('Camera capture is not supported in this browser or requires HTTPS / localhost.')
+      return
+    }
+    stopCameraStream()
+    setCameraStarting(true)
+    const preferredFacing = options?.preferredFacing ?? facingMode
+    try {
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: options?.deviceId
+            ? { deviceId: { exact: options.deviceId } }
+            : { facingMode: { ideal: preferredFacing } },
+          audio: false,
+        })
+      } catch (constraintErr) {
+        if (constraintErr instanceof DOMException && constraintErr.name === 'OverconstrainedError') {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+        } else {
+          throw constraintErr
+        }
+      }
+      streamRef.current = stream
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream
+        await videoRef.current.play().catch(() => undefined)
+      }
+      if (navigator.mediaDevices.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices()
+        const cameras = devices.filter(device => device.kind === 'videoinput')
+        setVideoDevices(cameras)
+        const activeTrack = stream.getVideoTracks()[0]
+        const activeId = activeTrack?.getSettings().deviceId
+        if (activeId) {
+          const idx = cameras.findIndex(cam => cam.deviceId === activeId)
+          if (idx >= 0) setActiveDeviceIndex(idx)
+        }
+      }
+    } catch (err) {
+      stopCameraStream()
+      setCameraError(describeCameraError(err))
+    } finally {
+      setCameraStarting(false)
+    }
+  }
+
+  function closeCamera() {
+    stopCameraStream()
+    setCameraOpen(false)
+    setCameraError('')
+    setRetakeItemId(null)
+  }
+
+  function switchCamera() {
+    if (videoDevices.length > 1) {
+      const nextIndex = (activeDeviceIndex + 1) % videoDevices.length
+      setActiveDeviceIndex(nextIndex)
+      void startCamera({ deviceId: videoDevices[nextIndex].deviceId })
+      return
+    }
+    const nextFacing = facingMode === 'environment' ? 'user' : 'environment'
+    setFacingMode(nextFacing)
+    void startCamera({ preferredFacing: nextFacing })
+  }
+
+  function capturePhoto() {
+    const video = videoRef.current
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      setCameraError('Camera preview is still loading. Please wait a moment before capturing.')
+      return
+    }
+    const canvas = document.createElement('canvas')
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      setCameraError('Could not capture image from camera.')
+      return
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(
+      blob => {
+        if (!blob) {
+          setCameraError('Could not encode captured photo.')
+          return
+        }
+        const seq = ++cameraSeqRef.current
+        const file = new File([blob], `camera-receipt-${Date.now()}-${seq}.jpg`, { type: 'image/jpeg' })
+        if (retakeItemId) {
+          const targetId = retakeItemId
+          setQueue(current => current.map(item => {
+            if (item.id !== targetId) return item
+            if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+            return {
+              ...item,
+              file,
+              previewUrl: URL.createObjectURL(file),
+              source: 'camera',
+              status: 'pending',
+              progress: 0,
+              error: '',
+            }
+          }))
+          setRetakeItemId(null)
+          setStage(-1)
+          setReportAvailable(false)
+        } else {
+          addFiles([file], 'camera')
+        }
+      },
+      'image/jpeg',
+      0.92,
+    )
+  }
+
+  function addFiles(files: FileList | File[], source: 'file' | 'camera' = 'file') {
     const candidates = Array.from(files)
     const accepted: QueueItem[] = []
     const rejected: string[] = []
@@ -229,6 +395,7 @@ function BulkUploadPanel({
         id: `${file.name}:${file.size}:${file.lastModified}`,
         file,
         previewUrl: URL.createObjectURL(file),
+        source,
         status: 'pending',
         progress: 0,
         error: '',
@@ -291,6 +458,9 @@ function BulkUploadPanel({
       if (item.receiptId !== null) itemIdByReceiptId.set(item.receiptId, item.id)
     })
     try {
+      if (!geminiOcrEnabled) {
+        await onGeminiOcrPreferenceChange(true)
+      }
       if (itemsNeedingUpload.length > 0) {
         setStage(0)
         const uploadIds = new Set(itemsNeedingUpload.map(item => item.id))
@@ -341,7 +511,7 @@ function BulkUploadPanel({
       setStage(2)
       const batchResult = await scanReceiptBatch(
         batchId,
-        selectedCategoryId !== null ? undefined : (templateId ? Number(templateId) : undefined),
+        selectedCategoryId !== null ? undefined : (defaultTemplateId ?? undefined),
       )
       extractionCompleted = true
       setQueue(current => current.map(row => {
@@ -457,7 +627,7 @@ function BulkUploadPanel({
       const saved = await saveReceiptExtraction(item.receiptId, {
         fields: item.fields,
         items: item.items,
-        template_id: item.result?.template_id ?? (templateId ? Number(templateId) : null),
+        template_id: item.result?.template_id ?? defaultTemplateId,
       })
       setQueue(current => current.map(row => (
         row.id === item.id
@@ -559,26 +729,9 @@ function BulkUploadPanel({
       </label>
 
       <div className="bulk-source-actions">
-        <button className="primary-button" type="button" disabled={processing} onClick={() => fileInput.current?.click()}>
-          <FolderOpen size={15} /> Select Files
-        </button>
-        <button className="secondary-button" type="button" disabled={processing} onClick={() => cameraInput.current?.click()}>
+        <button className="secondary-button" type="button" disabled={processing} onClick={() => void startCamera()}>
           <Camera size={15} /> Camera
         </button>
-        <input
-          ref={cameraInput}
-          className="visually-hidden"
-          type="file"
-          accept="image/*"
-          capture="environment"
-          multiple
-          disabled={processing}
-          onChange={event => {
-            if (event.target.files) addFiles(event.target.files)
-            event.target.value = ''
-          }}
-          aria-label="Capture receipt with camera"
-        />
         <label className="engine-choice">
           Saved batches
           <select
@@ -609,19 +762,108 @@ function BulkUploadPanel({
             ))}
           </select>
         </label>
-        <label className="engine-choice">
-          Extraction template
-          <select
-            value={templateId}
-            disabled={processing || selectedCategoryId !== null}
-            onChange={event => setTemplateId(event.target.value)}
-          >
-            {templates.map(template => (
-              <option key={template.id} value={template.id}>{template.name}</option>
-            ))}
-          </select>
-        </label>
       </div>
+
+      {cameraOpen && (
+        <div className="camera-capture-panel" role="region" aria-label="Camera capture">
+          <div className="camera-capture-header">
+            <div>
+              <strong>Live Camera Capture</strong>
+              <p className="notice" style={{ margin: '2px 0 0' }}>
+                {retakeItemId
+                  ? 'Retaking selected photo — click Capture Photo to replace it.'
+                  : 'Capture one or more receipt photos consecutively. Click Done when finished.'}
+              </p>
+            </div>
+            <div className="row-actions">
+              {videoDevices.length > 1 && (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={cameraStarting}
+                  onClick={switchCamera}
+                >
+                  <RefreshCw size={14} /> Switch Camera
+                </button>
+              )}
+              <button className="secondary-button" type="button" onClick={closeCamera}>
+                <X size={14} /> Done / Close Camera
+              </button>
+            </div>
+          </div>
+
+          {cameraError ? (
+            <div className="app-alert" role="alert">
+              <span>{cameraError}</span>
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => void startCamera()}
+              >
+                Retry Camera
+              </button>
+            </div>
+          ) : (
+            <div className="camera-preview-frame">
+              <video ref={videoRef} autoPlay playsInline muted />
+              {cameraStarting && (
+                <div className="camera-loading-overlay">Starting camera…</div>
+              )}
+            </div>
+          )}
+
+          <div className="camera-capture-actions">
+            {retakeItemId && (
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => setRetakeItemId(null)}
+              >
+                Cancel Retake
+              </button>
+            )}
+            <button
+              className="primary-button"
+              type="button"
+              disabled={cameraStarting || Boolean(cameraError)}
+              onClick={capturePhoto}
+            >
+              <Camera size={15} /> {retakeItemId ? 'Capture Replacement' : 'Capture Photo'}
+            </button>
+          </div>
+
+          {queue.some(item => item.source === 'camera' && item.receiptId === null) && (
+            <div className="camera-captures-strip">
+              {queue
+                .filter(item => item.source === 'camera' && item.receiptId === null)
+                .map((item, idx) => (
+                  <div key={item.id} className={`camera-capture-thumb ${retakeItemId === item.id ? 'retaking' : ''}`}>
+                    {item.previewUrl && <img src={item.previewUrl} alt={`Captured receipt ${idx + 1}`} />}
+                    <div className="camera-thumb-actions">
+                      <button
+                        className="text-button"
+                        type="button"
+                        onClick={() => setRetakeItemId(item.id)}
+                      >
+                        <RotateCcw size={12} /> Retake
+                      </button>
+                      <button
+                        className="text-button danger-text"
+                        type="button"
+                        onClick={() => {
+                          if (retakeItemId === item.id) setRetakeItemId(null)
+                          removeFile(item.id)
+                        }}
+                      >
+                        <Trash2 size={12} /> Remove
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {selectedCategoryId !== null && (() => {
         const selectedCategory = categories.find(c => c.id === selectedCategoryId)
@@ -639,22 +881,6 @@ function BulkUploadPanel({
           </div>
         )
       })()}
-
-      <div style={{ display: 'grid', gap: '8px', marginTop: '14px', padding: '14px', borderRadius: '12px', background: '#E6E2D0', border: '1px solid rgba(140, 115, 80, 0.18)' }}>
-        <label className="cloud-consent" style={{ margin: 0 }}>
-          <input
-            type="checkbox"
-            checked={geminiOcrEnabled}
-            disabled={processing || preferenceSaving}
-            onChange={event => void onGeminiOcrPreferenceChange(event.target.checked)}
-          />
-          <Sparkles size={15} color="#8C7350" />
-          <span>Enable automatic Gemini cloud OCR</span>
-        </label>
-        <p className="notice" style={{ margin: 0 }}>
-          When enabled, receipt documents are sent to Google&apos;s Gemini API for structured extraction. Turn this off to use local OCR engines. Camera capture depends on device permissions.
-        </p>
-      </div>
 
       {error && <div className="app-alert" role="alert" style={{ marginTop: '14px' }}>{error}</div>}
 
@@ -736,6 +962,18 @@ function BulkUploadPanel({
                       {item.status === 'failed' && (
                         <button className="text-button" type="button" disabled={processing} onClick={() => void processQueue([item])}>
                           <RotateCcw size={13} /> Retry
+                        </button>
+                      )}
+                      {item.receiptId === null && item.status !== 'processing' && item.source === 'camera' && (
+                        <button
+                          className="text-button"
+                          type="button"
+                          onClick={() => {
+                            setRetakeItemId(item.id)
+                            if (!cameraOpen) void startCamera()
+                          }}
+                        >
+                          <RotateCcw size={13} /> Retake
                         </button>
                       )}
                       {item.receiptId === null && item.status !== 'processing' && (

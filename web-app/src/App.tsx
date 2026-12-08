@@ -11,7 +11,6 @@ import {
   FileSpreadsheet,
   FileText,
   Filter,
-  HelpCircle,
   IndianRupee,
   LayoutDashboard,
   LogOut,
@@ -762,22 +761,6 @@ function App() {
         </div>
 
         <div className="sidebar-bottom">
-          <div className="help-card">
-            <div className="help-card-top">
-              <div className="help-icon">
-                <HelpCircle size={16} />
-              </div>
-              <h3>Need assistance?</h3>
-            </div>
-            <p>Manage receipt extraction templates, categories, and financial exports seamlessly.</p>
-            <button
-              type="button"
-              onClick={() => setError('For account assistance, contact your system administrator.')}
-            >
-              Get Help <ArrowRight size={12} />
-            </button>
-          </div>
-
           <div className="profile">
             <div className="avatar">{user.name.charAt(0).toUpperCase()}</div>
             <div className="profile-info">
@@ -824,8 +807,8 @@ function App() {
               <h1>{activeMeta.title}</h1>
               <p className="subtitle">{activeMeta.subtitle}</p>
             </div>
-            <div className="welcome-actions">
-              {activePage === 'Dashboard' && (
+            {activePage === 'Dashboard' && (
+              <div className="welcome-actions">
                 <button
                   type="button"
                   className="secondary-button"
@@ -833,18 +816,8 @@ function App() {
                 >
                   <Plus size={15} /> Add Transaction
                 </button>
-              )}
-              <button
-                type="button"
-                className="primary-button"
-                onClick={() => {
-                  navigateTo('Upload Receipt')
-                  closeTransactionForm()
-                }}
-              >
-                <UploadCloud size={15} /> Upload Receipt
-              </button>
-            </div>
+              </div>
+            )}
           </section>
 
           {error && !draft && (
@@ -875,7 +848,6 @@ function App() {
             <BulkUploadPanel
               categories={categories}
               geminiOcrEnabled={user.gemini_ocr_enabled}
-              preferenceSaving={actionLoading === 'gemini-preference'}
               onGeminiOcrPreferenceChange={changeGeminiOcrPreference}
               onProcessed={() => setRefreshVersion(value => value + 1)}
               onReviewReceipt={openReceiptReview}
