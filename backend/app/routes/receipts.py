@@ -3,6 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 import mimetypes
 import os
+import re
 import uuid
 from pathlib import Path
 
@@ -13,10 +14,21 @@ from sqlalchemy.orm import Session, joinedload
 
 from ..auth import get_current_user
 from ..database import BACKEND_DIR, get_db
-from ..models import Category, EntityGroup, Receipt, ReceiptBatch, ReceiptExtraction, ReceiptLineItem, Transaction, User
+from ..models import (
+    Category,
+    EntityGroup,
+    Receipt,
+    ReceiptBatch,
+    ReceiptExtraction,
+    ReceiptLineItem,
+    Transaction,
+    User,
+    indian_financial_year_label,
+)
 from ..schemas import (
     CategoryHierarchyNode,
     EntityGroupHierarchyNode,
+    FinancialYearHierarchyNode,
     ReceiptBatchSummary,
     ReceiptCategoryUpdate,
     ReceiptEntityUpdate,
@@ -238,6 +250,7 @@ def filter_receipts_query(
     payment_method: str | None = None,
     product: str | None = None,
     status_filter: str | None = None,
+    financial_year: str | None = None,
 ):
     _backfill_extraction_summaries(db, user.id)
     query = db.query(Receipt).filter(Receipt.user_id == user.id)
@@ -261,6 +274,24 @@ def filter_receipts_query(
         query = query.filter(Receipt.entity_group_id == entity_group_id)
     if status_filter:
         query = query.filter(Receipt.processing_status == status_filter)
+    if financial_year is not None and financial_year.strip():
+        fy_raw = financial_year.strip()
+        if fy_raw.casefold() in {"date unknown", "unknown"}:
+            query = query.filter(Receipt.upload_date.is_(None))
+        else:
+            fy_match = re.match(r"^(?:fy\s*)?(\d{4})(?:\s*[-/]\s*\d{2,4})?$", fy_raw, re.IGNORECASE)
+            if not fy_match:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Invalid financial_year format. Use 'FY YYYY/YY' or 'Date Unknown'.",
+                )
+            fy_start = int(fy_match.group(1))
+            fy_start_dt = datetime(fy_start, 4, 1, 0, 0, 0)
+            fy_end_dt = datetime(fy_start + 1, 3, 31, 23, 59, 59, 999999)
+            query = query.filter(
+                Receipt.upload_date >= fy_start_dt,
+                Receipt.upload_date <= fy_end_dt,
+            )
     if month is not None and not 1 <= month <= 12:
         raise HTTPException(status_code=422, detail="month must be between 1 and 12")
     if year is not None and not 2000 <= year <= 2100:
@@ -453,6 +484,7 @@ def list_receipts(
     payment_method: str | None = None,
     product: str | None = None,
     status_filter: str | None = None,
+    financial_year: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -475,61 +507,20 @@ def list_receipts(
         payment_method=payment_method,
         product=product,
         status_filter=status_filter,
+        financial_year=financial_year,
     )
     return (
-        query.options(joinedload(Receipt.category), joinedload(Receipt.entity_group))
-        .order_by(Receipt.upload_date.desc())
-        .all()
-    )
-
-
-@router.get("/hierarchy", response_model=ReceiptHierarchyOut)
-def get_receipt_hierarchy(
-    category_id: int | None = Query(default=None, gt=0),
-    entity_group_id: int | None = Query(default=None, gt=0),
-    uncategorized: bool = False,
-    date_from: datetime | None = None,
-    date_to: datetime | None = None,
-    month: int | None = None,
-    year: int | None = None,
-    amount: Decimal | None = Query(default=None, ge=0),
-    amount_min: Decimal | None = Query(default=None, ge=0),
-    amount_max: Decimal | None = Query(default=None, ge=0),
-    merchant: str | None = None,
-    donor: str | None = None,
-    receipt_number: str | None = None,
-    payment_method: str | None = None,
-    product: str | None = None,
-    status_filter: str | None = None,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    receipts = (
-        filter_receipts_query(
-            db=db,
-            user=current_user,
-            category_id=category_id,
-            entity_group_id=entity_group_id,
-            uncategorized=uncategorized,
-            date_from=date_from,
-            date_to=date_to,
-            month=month,
-            year=year,
-            amount=amount,
-            amount_min=amount_min,
-            amount_max=amount_max,
-            merchant=merchant,
-            donor=donor,
-            receipt_number=receipt_number,
-            payment_method=payment_method,
-            product=product,
-            status_filter=status_filter,
+        query.options(
+            joinedload(Receipt.category),
+            joinedload(Receipt.entity_group),
+            joinedload(Receipt.extraction),
         )
-        .options(joinedload(Receipt.category), joinedload(Receipt.entity_group))
         .order_by(Receipt.upload_date.desc())
         .all()
     )
 
+
+def _build_category_hierarchy_nodes(receipts: list[Receipt]) -> list[CategoryHierarchyNode]:
     cat_buckets: dict[int | None, dict] = {}
     for receipt in receipts:
         cid = receipt.category_id
@@ -591,7 +582,94 @@ def get_receipt_hierarchy(
                 entities=entity_nodes,
             )
         )
-    return ReceiptHierarchyOut(total_receipts=len(receipts), categories=category_nodes)
+    return category_nodes
+
+
+def _fy_sort_key(label: str) -> tuple[int, int]:
+    if label == "Date Unknown":
+        return (1, 0)
+    match = re.match(r"^FY\s*(\d{4})(?:/\d{2})?$", label)
+    if match:
+        return (0, -int(match.group(1)))
+    return (2, 0)
+
+
+@router.get("/hierarchy", response_model=ReceiptHierarchyOut)
+def get_receipt_hierarchy(
+    category_id: int | None = Query(default=None, gt=0),
+    entity_group_id: int | None = Query(default=None, gt=0),
+    uncategorized: bool = False,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    amount: Decimal | None = Query(default=None, ge=0),
+    amount_min: Decimal | None = Query(default=None, ge=0),
+    amount_max: Decimal | None = Query(default=None, ge=0),
+    merchant: str | None = None,
+    donor: str | None = None,
+    receipt_number: str | None = None,
+    payment_method: str | None = None,
+    product: str | None = None,
+    status_filter: str | None = None,
+    financial_year: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    receipts = (
+        filter_receipts_query(
+            db=db,
+            user=current_user,
+            category_id=category_id,
+            entity_group_id=entity_group_id,
+            uncategorized=uncategorized,
+            date_from=date_from,
+            date_to=date_to,
+            month=month,
+            year=year,
+            amount=amount,
+            amount_min=amount_min,
+            amount_max=amount_max,
+            merchant=merchant,
+            donor=donor,
+            receipt_number=receipt_number,
+            payment_method=payment_method,
+            product=product,
+            status_filter=status_filter,
+            financial_year=financial_year,
+        )
+        .options(
+            joinedload(Receipt.category),
+            joinedload(Receipt.entity_group),
+            joinedload(Receipt.extraction),
+        )
+        .order_by(Receipt.upload_date.desc())
+        .all()
+    )
+
+    category_nodes = _build_category_hierarchy_nodes(receipts)
+
+    fy_buckets: dict[str, list[Receipt]] = {}
+    for receipt in receipts:
+        fy_label = receipt.financial_year or "Date Unknown"
+        fy_buckets.setdefault(fy_label, []).append(receipt)
+
+    current_fy = indian_financial_year_label(datetime.now()) or f"FY {datetime.now().year}"
+    available_fys = sorted(set(fy_buckets.keys()) | {current_fy}, key=_fy_sort_key)
+    fy_nodes = [
+        FinancialYearHierarchyNode(
+            financial_year=fy_label,
+            receipt_count=len(fy_receipts),
+            categories=_build_category_hierarchy_nodes(fy_receipts),
+        )
+        for fy_label, fy_receipts in sorted(fy_buckets.items(), key=lambda item: _fy_sort_key(item[0]))
+    ]
+    return ReceiptHierarchyOut(
+        total_receipts=len(receipts),
+        available_financial_years=available_fys,
+        financial_years=fy_nodes,
+        categories=category_nodes,
+    )
 
 
 @router.get("/filter-summary", response_model=ReceiptFilterSummary)

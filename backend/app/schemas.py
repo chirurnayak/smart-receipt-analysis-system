@@ -47,6 +47,8 @@ class ReceiptOut(BaseModel):
     entity_group_id: int | None = None
     entity_name: str | None = None
     entity_missing: bool = False
+    transaction_date: datetime | None = None
+    financial_year: str | None = None
 
 
 class CategoryFieldDefinition(BaseModel):
@@ -146,8 +148,16 @@ class CategoryHierarchyNode(BaseModel):
     entities: list[EntityGroupHierarchyNode] = Field(default_factory=list)
 
 
+class FinancialYearHierarchyNode(BaseModel):
+    financial_year: str
+    receipt_count: int
+    categories: list[CategoryHierarchyNode] = Field(default_factory=list)
+
+
 class ReceiptHierarchyOut(BaseModel):
     total_receipts: int
+    available_financial_years: list[str] = Field(default_factory=list)
+    financial_years: list[FinancialYearHierarchyNode] = Field(default_factory=list)
     categories: list[CategoryHierarchyNode] = Field(default_factory=list)
 
 

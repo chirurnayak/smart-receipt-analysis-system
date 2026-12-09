@@ -21,6 +21,8 @@ export interface Receipt {
   entity_group_id: number | null
   entity_name: string | null
   entity_missing: boolean
+  transaction_date?: string | null
+  financial_year?: string | null
 }
 
 export interface EntityGroupHierarchyNode {
@@ -40,8 +42,16 @@ export interface CategoryHierarchyNode {
   entities: EntityGroupHierarchyNode[]
 }
 
+export interface FinancialYearHierarchyNode {
+  financial_year: string
+  receipt_count: number
+  categories: CategoryHierarchyNode[]
+}
+
 export interface ReceiptHierarchy {
   total_receipts: number
+  available_financial_years?: string[]
+  financial_years?: FinancialYearHierarchyNode[]
   categories: CategoryHierarchyNode[]
 }
 

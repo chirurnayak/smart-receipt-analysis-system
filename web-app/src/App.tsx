@@ -1371,7 +1371,7 @@ function App() {
             </div>
           )}
 
-          <footer className="footer">© {new Date().getFullYear()} ReceiptIQ. Smart Receipt OCR &amp; Payment Analysis.</footer>
+          <footer className="footer">ReceiptIQ</footer>
         </div>
       </main>
 

@@ -80,6 +80,15 @@ class ReceiptBatch(Base):
     receipts = relationship("Receipt", back_populates="batch")
 
 
+def indian_financial_year_label(dt: datetime | None) -> str | None:
+    """Return Indian FY label (e.g. 'FY 2026/27' for 1 Apr 2026 - 31 Mar 2027), or None if missing."""
+    if dt is None:
+        return None
+    fy_start = dt.year if dt.month >= 4 else dt.year - 1
+    fy_end_short = (fy_start + 1) % 100
+    return f"FY {fy_start}/{fy_end_short:02d}"
+
+
 class Receipt(Base):
     __tablename__ = "receipts"
 
@@ -124,6 +133,16 @@ class Receipt(Base):
     @property
     def entity_missing(self) -> bool:
         return bool(self.entity_group.is_missing) if self.entity_group else False
+
+    @property
+    def transaction_date(self) -> datetime | None:
+        if self.extraction and self.extraction.extracted_date is not None:
+            return self.extraction.extracted_date
+        return None
+
+    @property
+    def financial_year(self) -> str | None:
+        return indian_financial_year_label(self.upload_date)
 
 
 class Transaction(Base):

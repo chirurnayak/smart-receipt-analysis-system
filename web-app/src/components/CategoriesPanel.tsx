@@ -25,6 +25,24 @@ interface CategoriesPanelProps {
 
 const EMPTY_CATEGORY = { name: '', description: '', color: '#C0A24A' }
 
+function getCurrentIndianFinancialYear(now = new Date()): string {
+  const fyStart = now.getMonth() + 1 >= 4 ? now.getFullYear() : now.getFullYear() - 1
+  const fyEndShort = String((fyStart + 1) % 100).padStart(2, '0')
+  return `FY ${fyStart}/${fyEndShort}`
+}
+
+function compareFinancialYears(a: string, b: string): number {
+  if (a === b) return 0
+  if (a === 'Date Unknown') return 1
+  if (b === 'Date Unknown') return -1
+  const matchA = a.match(/^FY\s*(\d{4})(?:\/\d{2})?$/)
+  const matchB = b.match(/^FY\s*(\d{4})(?:\/\d{2})?$/)
+  if (matchA && matchB) {
+    return Number(matchB[1]) - Number(matchA[1])
+  }
+  return a.localeCompare(b)
+}
+
 function toFieldKey(label: string, existingKeys: Set<string>): string {
   const base = label
     .trim()
@@ -49,6 +67,7 @@ function CategoriesPanel({
   const [form, setForm] = useState(EMPTY_CATEGORY)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [configuringCategoryId, setConfiguringCategoryId] = useState<number | null>(null)
+  const [selectedFinancialYear, setSelectedFinancialYear] = useState<string>(() => getCurrentIndianFinancialYear())
   const [activeFolderCategoryId, setActiveFolderCategoryId] = useState<number | null>(null)
   const [selectedFolderReceiptIds, setSelectedFolderReceiptIds] = useState<number[]>([])
   const [exportingFolder, setExportingFolder] = useState('')
@@ -60,20 +79,33 @@ function CategoriesPanel({
   const [fieldNotice, setFieldNotice] = useState('')
   const [error, setError] = useState('')
 
+  const availableFinancialYears = useMemo(() => {
+    const years = new Set<string>([getCurrentIndianFinancialYear()])
+    for (const r of receipts) {
+      years.add(r.financial_year || 'Date Unknown')
+    }
+    return Array.from(years).sort(compareFinancialYears)
+  }, [receipts])
+
+  const fyReceipts = useMemo(
+    () => receipts.filter(r => (r.financial_year || 'Date Unknown') === selectedFinancialYear),
+    [receipts, selectedFinancialYear],
+  )
+
   const receiptCountByCategory = useMemo(() => {
     const counts = new Map<number, number>()
-    for (const r of receipts) {
+    for (const r of fyReceipts) {
       if (r.category_id !== null) {
         counts.set(r.category_id, (counts.get(r.category_id) ?? 0) + 1)
       }
     }
     return counts
-  }, [receipts])
+  }, [fyReceipts])
 
   const folderReceipts = useMemo(() => {
-    if (activeFolderCategoryId === null) return receipts
-    return receipts.filter(r => r.category_id === activeFolderCategoryId)
-  }, [receipts, activeFolderCategoryId])
+    if (activeFolderCategoryId === null) return fyReceipts
+    return fyReceipts.filter(r => r.category_id === activeFolderCategoryId)
+  }, [fyReceipts, activeFolderCategoryId])
 
   function startEditing(category: ReceiptCategory) {
     setEditingId(category.id)
@@ -228,7 +260,26 @@ function CategoriesPanel({
           <h2>Receipt Categories &amp; Field Configurations</h2>
           <p>Create categories (such as Temple, Shopping, Restaurant) and configure their OCR &amp; review fields before uploading receipts.</p>
         </div>
-        <span className="period-tag tabular-nums">{categories.length} configured</span>
+        <div className="row-actions" style={{ alignItems: 'center' }}>
+          <label className="engine-choice" style={{ flexDirection: 'row', alignItems: 'center', gap: '8px' }}>
+            <span>Financial Year:</span>
+            <select
+              aria-label="Financial Year"
+              value={selectedFinancialYear}
+              onChange={event => {
+                setSelectedFinancialYear(event.target.value)
+                setSelectedFolderReceiptIds([])
+              }}
+            >
+              {availableFinancialYears.map(fy => (
+                <option key={fy} value={fy}>
+                  {fy}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="period-tag tabular-nums">{categories.length} configured</span>
+        </div>
       </div>
       {error && <div className="app-alert" role="alert" style={{ marginTop: '14px' }}>{error}</div>}
       <form className="category-form" onSubmit={event => void saveCategory(event)}>
@@ -359,15 +410,11 @@ function CategoriesPanel({
                   setExportingFolder('')
                 }
               }}
-              onExportCategoryPdf={async (categoryId, _name, receiptIds) => {
+              onExportCategoryPdf={async (_categoryId, _name, receiptIds) => {
                 setExportingFolder('export-pdf')
                 setError('')
                 try {
-                  if (categoryId !== null) {
-                    await downloadReceiptPdfs([], false, { category_id: categoryId })
-                  } else {
-                    await downloadReceiptPdfs(receiptIds, false, {})
-                  }
+                  await downloadReceiptPdfs(receiptIds, false, {})
                 } catch (requestError) {
                   setError(getErrorMessage(requestError, 'Could not export category PDF.'))
                 } finally {
