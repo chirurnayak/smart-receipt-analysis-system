@@ -19,6 +19,7 @@ from ..services.category_fields import (
     normalize_category_fields,
     parse_category_fields_json,
 )
+from ..services.transaction_service import backfill_manual_transaction_categories
 
 
 router = APIRouter(prefix="/categories", tags=["categories"])
@@ -70,6 +71,7 @@ def list_categories(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    backfill_manual_transaction_categories(db, current_user.id)
     categories = (
         db.query(Category)
         .filter(Category.user_id == current_user.id)

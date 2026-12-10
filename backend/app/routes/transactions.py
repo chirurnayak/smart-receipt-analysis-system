@@ -2,13 +2,17 @@ from datetime import datetime
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from ..auth import get_current_user
 from ..database import get_db
-from ..models import Receipt, Transaction, User
+from ..models import Category, Receipt, Transaction, User
 from ..schemas import TransactionCreate, TransactionOut, TransactionUpdate
-from ..services.transaction_service import update_duplicate_status
+from ..services.transaction_service import (
+    backfill_manual_transaction_categories,
+    ensure_added_transactions_category,
+    update_duplicate_status,
+)
 
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
@@ -28,6 +32,13 @@ def validate_receipt(db: Session, receipt_id: int | None, user: User) -> None:
             raise HTTPException(status_code=400, detail="Invalid receipt_id")
 
 
+def validate_category(db: Session, category_id: int | None, user: User) -> None:
+    if category_id is not None:
+        category = db.get(Category, category_id)
+        if not category or category.user_id != user.id:
+            raise HTTPException(status_code=400, detail="Invalid category_id")
+
+
 @router.post("", response_model=TransactionOut, status_code=201)
 def create_transaction(
     payload: TransactionCreate,
@@ -35,7 +46,12 @@ def create_transaction(
     current_user: User = Depends(get_current_user),
 ):
     validate_receipt(db, payload.receipt_id, current_user)
-    transaction = Transaction(user_id=current_user.id, **payload.model_dump())
+    validate_category(db, payload.category_id, current_user)
+    data = payload.model_dump()
+    if data.get("receipt_id") is None and data.get("category_id") is None:
+        added_cat = ensure_added_transactions_category(db, current_user.id)
+        data["category_id"] = added_cat.id
+    transaction = Transaction(user_id=current_user.id, **data)
     db.add(transaction)
     db.flush()
     update_duplicate_status(db, current_user.id, transaction)
@@ -48,6 +64,7 @@ def create_transaction(
 def list_transactions(
     payer_name: str | None = Query(default=None),
     transaction_id: str | None = Query(default=None),
+    category_id: int | None = Query(default=None),
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     amount_min: Decimal | None = Query(default=None),
@@ -58,11 +75,18 @@ def list_transactions(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    query = db.query(Transaction).filter(Transaction.user_id == current_user.id)
+    backfill_manual_transaction_categories(db, current_user.id)
+    query = (
+        db.query(Transaction)
+        .options(joinedload(Transaction.category))
+        .filter(Transaction.user_id == current_user.id)
+    )
     if payer_name:
         query = query.filter(Transaction.payer_name.ilike(f"%{payer_name}%"))
     if transaction_id:
         query = query.filter(Transaction.transaction_id.ilike(f"%{transaction_id}%"))
+    if category_id is not None:
+        query = query.filter(Transaction.category_id == category_id)
     if date_from:
         query = query.filter(Transaction.transaction_date >= date_from)
     if date_to:
@@ -91,6 +115,7 @@ def update_transaction(
     transaction = owned_transaction(db, transaction_id, current_user)
     changes = payload.model_dump(exclude_unset=True)
     validate_receipt(db, changes.get("receipt_id"), current_user)
+    validate_category(db, changes.get("category_id"), current_user)
     for field, value in changes.items():
         setattr(transaction, field, value)
     db.flush()

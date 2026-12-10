@@ -41,6 +41,7 @@ class Category(Base):
     user = relationship("User", back_populates="categories")
     receipts = relationship("Receipt", back_populates="category")
     entity_groups = relationship("EntityGroup", back_populates="category")
+    transactions = relationship("Transaction", back_populates="category")
 
 
 class EntityGroup(Base):
@@ -151,6 +152,9 @@ class Transaction(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     receipt_id: Mapped[int | None] = mapped_column(ForeignKey("receipts.id"), nullable=True)
+    category_id: Mapped[int | None] = mapped_column(
+        ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     payer_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     transaction_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
@@ -162,6 +166,15 @@ class Transaction(Base):
 
     user = relationship("User", back_populates="transactions")
     receipt = relationship("Receipt", back_populates="transactions")
+    category = relationship("Category", back_populates="transactions")
+
+    @property
+    def category_name(self) -> str | None:
+        return self.category.name if self.category else None
+
+    @property
+    def financial_year(self) -> str | None:
+        return indian_financial_year_label(self.transaction_date)
 
 
 class ExtractionTemplate(Base):

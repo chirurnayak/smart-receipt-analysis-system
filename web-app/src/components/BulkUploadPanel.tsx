@@ -757,9 +757,11 @@ function BulkUploadPanel({
             onChange={event => setSelectedCategoryId(event.target.value ? Number(event.target.value) : null)}
           >
             <option value="">Select a category for this batch…</option>
-            {categories.map(category => (
-              <option key={category.id} value={category.id}>{category.name}</option>
-            ))}
+            {categories
+              .filter(category => category.name.trim().toLowerCase() !== 'added transactions')
+              .map(category => (
+                <option key={category.id} value={category.id}>{category.name}</option>
+              ))}
           </select>
         </label>
       </div>

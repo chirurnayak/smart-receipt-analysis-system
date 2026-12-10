@@ -52,6 +52,7 @@ def upgrade_schema(target_engine: Engine = engine) -> None:
     user_columns = {column["name"] for column in inspector.get_columns("users")}
     category_columns = {column["name"] for column in inspector.get_columns("categories")}
     extraction_columns = {column["name"] for column in inspector.get_columns("receipt_extractions")}
+    transaction_columns = {column["name"] for column in inspector.get_columns("transactions")}
     with target_engine.begin() as connection:
         if "fields_json" not in category_columns:
             connection.execute(
@@ -108,6 +109,66 @@ def upgrade_schema(target_engine: Engine = engine) -> None:
             connection.execute(
                 text("ALTER TABLE users ADD COLUMN gemini_ocr_enabled BOOLEAN NOT NULL DEFAULT 0")
             )
+        if "category_id" not in transaction_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE transactions ADD COLUMN category_id INTEGER "
+                    "REFERENCES categories(id) ON DELETE SET NULL"
+                )
+            )
+        connection.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_transactions_category_id ON transactions(category_id)")
+        )
+        # Consolidate any duplicate 'Added Transactions' categories per user before enforcing uniqueness
+        dup_groups = connection.execute(
+            text(
+                "SELECT user_id, MIN(id) AS canonical_id "
+                "FROM categories "
+                "WHERE lower(trim(name)) = 'added transactions' "
+                "GROUP BY user_id HAVING COUNT(*) > 1"
+            )
+        ).fetchall()
+        for uid, canonical_id in dup_groups:
+            connection.execute(
+                text(
+                    "UPDATE transactions SET category_id = :canonical_id "
+                    "WHERE user_id = :uid AND category_id IN ("
+                    "SELECT id FROM categories WHERE user_id = :uid "
+                    "AND lower(trim(name)) = 'added transactions' AND id != :canonical_id)"
+                ),
+                {"canonical_id": canonical_id, "uid": uid},
+            )
+            connection.execute(
+                text(
+                    "UPDATE receipts SET category_id = :canonical_id "
+                    "WHERE user_id = :uid AND category_id IN ("
+                    "SELECT id FROM categories WHERE user_id = :uid "
+                    "AND lower(trim(name)) = 'added transactions' AND id != :canonical_id)"
+                ),
+                {"canonical_id": canonical_id, "uid": uid},
+            )
+            connection.execute(
+                text(
+                    "UPDATE entity_groups SET category_id = :canonical_id "
+                    "WHERE user_id = :uid AND category_id IN ("
+                    "SELECT id FROM categories WHERE user_id = :uid "
+                    "AND lower(trim(name)) = 'added transactions' AND id != :canonical_id)"
+                ),
+                {"canonical_id": canonical_id, "uid": uid},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM categories WHERE user_id = :uid "
+                    "AND lower(trim(name)) = 'added transactions' AND id != :canonical_id"
+                ),
+                {"canonical_id": canonical_id, "uid": uid},
+            )
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_categories_user_lower_name "
+                "ON categories(user_id, lower(trim(name)))"
+            )
+        )
         connection.execute(
             text("CREATE INDEX IF NOT EXISTS ix_receipts_category_id ON receipts(category_id)")
         )

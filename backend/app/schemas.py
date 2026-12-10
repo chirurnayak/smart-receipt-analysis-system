@@ -163,6 +163,7 @@ class ReceiptHierarchyOut(BaseModel):
 
 class TransactionBase(BaseModel):
     receipt_id: int | None = None
+    category_id: int | None = None
     payer_name: str | None = Field(default=None, max_length=255)
     transaction_id: str | None = Field(default=None, max_length=255)
     amount: Decimal = Field(gt=0, decimal_places=2)
@@ -177,6 +178,7 @@ class TransactionCreate(TransactionBase):
 
 class TransactionUpdate(BaseModel):
     receipt_id: int | None = None
+    category_id: int | None = None
     payer_name: str | None = Field(default=None, max_length=255)
     transaction_id: str | None = Field(default=None, max_length=255)
     amount: Decimal | None = Field(default=None, gt=0, decimal_places=2)
@@ -188,6 +190,8 @@ class TransactionUpdate(BaseModel):
 class TransactionOut(TransactionBase):
     model_config = ConfigDict(from_attributes=True)
     id: int
+    category_name: str | None = None
+    financial_year: str | None = None
     duplicate_status: bool
     created_at: datetime
 

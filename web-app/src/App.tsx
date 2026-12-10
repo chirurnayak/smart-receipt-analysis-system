@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowDown,
   ArrowRight,
@@ -157,9 +157,11 @@ function App() {
   const [refreshVersion, setRefreshVersion] = useState(0)
   const [receiptViewMode, setReceiptViewMode] = useState<'hierarchy' | 'flat'>('hierarchy')
   const [toasts, setToasts] = useState<ToastItem[]>([])
+  const toastIdRef = useRef(0)
 
   function pushToast(message: string, tone: 'success' | 'error' = 'success') {
-    const id = Date.now() + Math.floor(Math.random() * 1000)
+    toastIdRef.current += 1
+    const id = toastIdRef.current
     setToasts(current => [...current, { id, message, tone }])
     window.setTimeout(() => {
       setToasts(current => current.filter(t => t.id !== id))
@@ -382,7 +384,7 @@ function App() {
   function navigateTo(nextPage: NavPage) {
     setActivePage(nextPage)
     setMobileNavOpen(false)
-    setError('')
+    closeTransactionForm()
   }
 
   function openTransactionForm(receiptId: number | null = null) {
@@ -831,7 +833,7 @@ function App() {
 
           {dataLoading && <div className="loading-message" role="status">Syncing your financial records…</div>}
 
-          {draft && (
+          {activePage === 'Dashboard' && draft && (
             <TransactionEditor
               draft={draft}
               receipts={receipts}
@@ -864,6 +866,7 @@ function App() {
             <CategoriesPanel
               categories={categories}
               receipts={receipts}
+              transactions={allTransactions}
               onChanged={() => setRefreshVersion(value => value + 1)}
               onReviewReceipt={openReceiptReview}
               onDownloadReceipt={receipt => void downloadReceipt(receipt)}

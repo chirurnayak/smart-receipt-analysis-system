@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { ArrowDown, ArrowUp, Edit3, FolderOpen, Plus, Save, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
 import {
   createCategory,
@@ -6,17 +6,20 @@ import {
   downloadReceiptPdfs,
   getCategoryFieldPreset,
   getErrorMessage,
+  listTransactions,
   updateCategory,
   updateCategoryFields,
   type CategoryFieldDefinition,
   type Receipt,
   type ReceiptCategory,
+  type Transaction,
 } from '../services/backend'
 import ReceiptHierarchyView from './ReceiptHierarchyView'
 
 interface CategoriesPanelProps {
   categories: ReceiptCategory[]
   receipts?: Receipt[]
+  transactions?: Transaction[]
   onChanged: () => void
   onReviewReceipt?: (receiptId: number) => void
   onDownloadReceipt?: (receipt: Receipt) => void
@@ -59,6 +62,7 @@ function toFieldKey(label: string, existingKeys: Set<string>): string {
 function CategoriesPanel({
   categories,
   receipts = [],
+  transactions = [],
   onChanged,
   onReviewReceipt,
   onDownloadReceipt,
@@ -69,6 +73,8 @@ function CategoriesPanel({
   const [configuringCategoryId, setConfiguringCategoryId] = useState<number | null>(null)
   const [selectedFinancialYear, setSelectedFinancialYear] = useState<string>(() => getCurrentIndianFinancialYear())
   const [activeFolderCategoryId, setActiveFolderCategoryId] = useState<number | null>(null)
+  const [folderTransactions, setFolderTransactions] = useState<Transaction[]>([])
+  const [loadedFolderCategoryId, setLoadedFolderCategoryId] = useState<number | null>(null)
   const [selectedFolderReceiptIds, setSelectedFolderReceiptIds] = useState<number[]>([])
   const [exportingFolder, setExportingFolder] = useState('')
   const [fieldDrafts, setFieldDrafts] = useState<CategoryFieldDefinition[]>([])
@@ -84,13 +90,53 @@ function CategoriesPanel({
     for (const r of receipts) {
       years.add(r.financial_year || 'Date Unknown')
     }
+    for (const t of transactions) {
+      if (t.financial_year) years.add(t.financial_year)
+    }
     return Array.from(years).sort(compareFinancialYears)
-  }, [receipts])
+  }, [receipts, transactions])
 
   const fyReceipts = useMemo(
     () => receipts.filter(r => (r.financial_year || 'Date Unknown') === selectedFinancialYear),
     [receipts, selectedFinancialYear],
   )
+
+  const fyTransactions = useMemo(
+    () => transactions.filter(t => (t.financial_year || 'Date Unknown') === selectedFinancialYear),
+    [transactions, selectedFinancialYear],
+  )
+
+  const addedTransactionsCategory = useMemo(
+    () => categories.find(c => c.name.trim().toLowerCase() === 'added transactions') ?? null,
+    [categories],
+  )
+
+  const isAddedTransactionsFolder =
+    activeFolderCategoryId !== null && addedTransactionsCategory?.id === activeFolderCategoryId
+
+  useEffect(() => {
+    if (!isAddedTransactionsFolder || activeFolderCategoryId === null) {
+      return
+    }
+    let active = true
+    const targetCategoryId = activeFolderCategoryId
+    listTransactions({ category_id: targetCategoryId, page_size: 100 })
+      .then(data => {
+        if (active) {
+          setFolderTransactions(data)
+          setLoadedFolderCategoryId(targetCategoryId)
+        }
+      })
+      .catch(requestError => {
+        if (active) {
+          setError(getErrorMessage(requestError, 'Could not load Added Transactions.'))
+          setLoadedFolderCategoryId(targetCategoryId)
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [isAddedTransactionsFolder, activeFolderCategoryId, transactions])
 
   const receiptCountByCategory = useMemo(() => {
     const counts = new Map<number, number>()
@@ -99,8 +145,25 @@ function CategoriesPanel({
         counts.set(r.category_id, (counts.get(r.category_id) ?? 0) + 1)
       }
     }
+    for (const t of fyTransactions) {
+      if (t.category_id !== undefined && t.category_id !== null) {
+        counts.set(t.category_id, (counts.get(t.category_id) ?? 0) + 1)
+      }
+    }
     return counts
-  }, [fyReceipts])
+  }, [fyReceipts, fyTransactions])
+
+  const folderTransactionsLoading =
+    isAddedTransactionsFolder && activeFolderCategoryId !== null && loadedFolderCategoryId !== activeFolderCategoryId
+
+  const visibleFolderTransactions = useMemo(
+    () => (
+      isAddedTransactionsFolder
+        ? folderTransactions.filter(t => (t.financial_year || 'Date Unknown') === selectedFinancialYear)
+        : []
+    ),
+    [isAddedTransactionsFolder, folderTransactions, selectedFinancialYear],
+  )
 
   const folderReceipts = useMemo(() => {
     if (activeFolderCategoryId === null) return fyReceipts
@@ -332,7 +395,8 @@ function CategoriesPanel({
               <div>
                 <strong>{category.name}</strong>
                 <p>
-                  {category.description || 'No description'} · {(category.fields || []).length} configured field(s) · {folderCount} receipt(s)
+                  {category.description || 'No description'} · {(category.fields || []).length} configured field(s) · {folderCount}{' '}
+                  {category.name.trim().toLowerCase() === 'added transactions' ? 'transaction(s)' : 'receipt(s)'}
                 </p>
               </div>
               <div className="row-actions">
@@ -368,7 +432,11 @@ function CategoriesPanel({
               <h3>
                 {categories.find(c => c.id === activeFolderCategoryId)?.name ?? 'Category'} Folder
               </h3>
-              <p>Receipts organized by entity under this category.</p>
+              <p>
+                {isAddedTransactionsFolder
+                  ? 'Manually added transactions saved under this category.'
+                  : 'Receipts organized by entity under this category.'}
+              </p>
             </div>
             <button
               type="button"
@@ -378,7 +446,42 @@ function CategoriesPanel({
               <X size={14} /> Close Folder
             </button>
           </div>
-          {folderReceipts.length > 0 ? (
+          {isAddedTransactionsFolder ? (
+            folderTransactionsLoading ? (
+              <div className="loading-message" role="status">Loading transactions…</div>
+            ) : visibleFolderTransactions.length > 0 ? (
+              <div className="table-wrapper">
+                <table className="line-items-table">
+                  <thead>
+                    <tr>
+                      <th>Payer / Description</th>
+                      <th>Transaction ID</th>
+                      <th>Date</th>
+                      <th>Payment Method</th>
+                      <th>Reference</th>
+                      <th>Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleFolderTransactions.map(txn => (
+                      <tr key={txn.id}>
+                        <td>{txn.payer_name || '—'}</td>
+                        <td>{txn.transaction_id || '—'}</td>
+                        <td className="tabular-nums">{new Date(txn.transaction_date).toLocaleDateString('en-IN')}</td>
+                        <td>{txn.payment_method || '—'}</td>
+                        <td>{txn.reference_number || '—'}</td>
+                        <td className="tabular-nums">
+                          {new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(Number(txn.amount))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="empty-state">No manually added transactions in this financial year.</div>
+            )
+          ) : folderReceipts.length > 0 ? (
             <ReceiptHierarchyView
               receipts={folderReceipts}
               categories={categories}

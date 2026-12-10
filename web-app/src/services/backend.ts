@@ -128,6 +128,9 @@ export interface ReceiptFilterSummary {
 export interface Transaction {
   id: number
   receipt_id: number | null
+  category_id?: number | null
+  category_name?: string | null
+  financial_year?: string | null
   payer_name: string | null
   transaction_id: string | null
   amount: string
@@ -140,6 +143,7 @@ export interface Transaction {
 
 export interface TransactionPayload {
   receipt_id: number | null
+  category_id?: number | null
   payer_name: string | null
   transaction_id: string | null
   amount: string
