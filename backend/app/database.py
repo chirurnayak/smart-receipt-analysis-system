@@ -12,7 +12,12 @@ DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
 
 
 def _resolve_database_url(database_url: str) -> URL:
-    resolved_url = make_url(database_url)
+    normalized = database_url.strip()
+    if normalized.startswith("postgres://"):
+        normalized = "postgresql+psycopg://" + normalized[len("postgres://") :]
+    elif normalized.startswith("postgresql://"):
+        normalized = "postgresql+psycopg://" + normalized[len("postgresql://") :]
+    resolved_url = make_url(normalized)
     if (
         resolved_url.get_backend_name() == "sqlite"
         and resolved_url.database
@@ -43,9 +48,16 @@ def get_db():
 
 
 def upgrade_schema(target_engine: Engine = engine) -> None:
-    """Apply additive SQLite changes while preserving existing receipt records."""
+    """Apply additive schema changes while preserving existing receipt records."""
     Base.metadata.create_all(bind=target_engine)
     if target_engine.dialect.name != "sqlite":
+        with target_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_categories_user_lower_name "
+                    "ON categories(user_id, lower(trim(name)))"
+                )
+            )
         return
     inspector = inspect(target_engine)
     receipt_columns = {column["name"] for column in inspector.get_columns("receipts")}

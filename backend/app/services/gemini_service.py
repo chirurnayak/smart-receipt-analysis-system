@@ -1,5 +1,6 @@
 from io import BytesIO
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +14,7 @@ from .document_service import upright_pil_image
 MODEL_ID = "gemini-3-flash-preview"
 FALLBACK_MODEL_IDS = ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview")
 BACKEND_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+logger = logging.getLogger("receiptiq.ocr")
 
 VALID_SECTIONS = (
     "merchant_information",
@@ -254,23 +256,31 @@ def _generate_content(path: Path, prompt: str, api_key: str) -> str:
     document_bytes = path.read_bytes()
     if mime_type != "application/pdf":
         try:
+            from PIL import Image
+
             upright = upright_pil_image(path)
+            if max(upright.size) > 1600:
+                upright.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             buf = BytesIO()
             fmt = "PNG" if mime_type == "image/png" else "JPEG"
-            upright.save(buf, format=fmt)
+            if fmt == "JPEG":
+                upright.convert("RGB").save(buf, format="JPEG", quality=85, optimize=True)
+            else:
+                upright.save(buf, format="PNG", optimize=True)
             document_bytes = buf.getvalue()
             mime_type = "image/png" if fmt == "PNG" else "image/jpeg"
         except Exception:
             pass
     client = genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=90_000),
+        http_options=types.HttpOptions(timeout=35_000, api_version="v1beta"),
     )
 
     last_error: GeminiProcessingError | None = None
     models_to_try = [MODEL_ID, *[m for m in FALLBACK_MODEL_IDS if m != MODEL_ID]]
     for model_id in models_to_try:
         try:
+            logger.info("Gemini OCR request started: model=%s mime=%s bytes=%d", model_id, mime_type, len(document_bytes))
             response = client.models.generate_content(
                 model=model_id,
                 contents=[
@@ -285,12 +295,13 @@ def _generate_content(path: Path, prompt: str, api_key: str) -> str:
             )
         except Exception as exc:
             last_error = _classify_api_error(exc)
-            if last_error.category in {"authentication_failed", "unsupported_document"}:
+            if last_error.category in {"authentication_failed", "unsupported_document", "timeout"}:
                 raise last_error from None
             continue
 
         text = getattr(response, "text", None)
         if text and text.strip():
+            logger.info("Gemini OCR response received: model=%s chars=%d", model_id, len(text))
             return text
         last_error = GeminiProcessingError("invalid_response", "Gemini returned an empty response")
 

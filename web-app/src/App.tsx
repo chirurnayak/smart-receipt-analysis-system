@@ -15,6 +15,8 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   PlusCircle,
   ScanLine,
@@ -129,6 +131,7 @@ function App() {
     return 'Dashboard'
   })
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [showFiltersDrawer, setShowFiltersDrawer] = useState(false)
   const [payerSearch, setPayerSearch] = useState('')
   const [page, setPage] = useState(1)
@@ -718,13 +721,13 @@ function App() {
         aria-hidden="true"
       />
 
-      <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`}>
+      <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''} ${mobileNavOpen ? 'open' : ''}`}>
         <div className="sidebar-header-row">
-          <div className="brand">
+          <div className="brand" title="ReceiptIQ">
             <div className="brand-icon">
               <ScanLine size={20} strokeWidth={2.4} />
             </div>
-            <div>
+            <div className="brand-text">
               <h2>ReceiptIQ</h2>
               <span>SMART RECEIPT OCR</span>
             </div>
@@ -748,13 +751,15 @@ function App() {
                 <button
                   key={item.name}
                   type="button"
+                  title={item.name}
+                  aria-label={item.name}
                   className={`nav-item ${activePage === item.name ? 'active' : ''}`}
                   onClick={() => navigateTo(item.name)}
                 >
                   <span className="nav-icon-wrap">
                     <Icon size={16} />
                   </span>
-                  <span>{item.name}</span>
+                  <span className="nav-item-label">{item.name}</span>
                   {item.badge !== undefined && <span className="nav-badge tabular-nums">{item.badge}</span>}
                 </button>
               )
@@ -764,7 +769,7 @@ function App() {
 
         <div className="sidebar-bottom">
           <div className="profile">
-            <div className="avatar">{user.name.charAt(0).toUpperCase()}</div>
+            <div className="avatar" title={`${user.name} (${user.email})`}>{user.name.charAt(0).toUpperCase()}</div>
             <div className="profile-info">
               <strong>{user.name}</strong>
               <span>{user.email}</span>
@@ -776,9 +781,18 @@ function App() {
         </div>
       </aside>
 
-      <main className="main-content">
+      <main className={`main-content ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
         <header className="topbar">
           <div className="topbar-left">
+            <button
+              type="button"
+              className="sidebar-toggle-btn"
+              onClick={() => setSidebarCollapsed(current => !current)}
+              aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+            </button>
             <button
               type="button"
               className="mobile-menu-btn"

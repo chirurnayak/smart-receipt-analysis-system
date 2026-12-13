@@ -172,6 +172,8 @@ function BulkUploadPanel({
       setStage(batch.report_available ? 5 : -1)
       setError('')
     } catch (requestError) {
+      localStorage.removeItem(ACTIVE_BATCH_KEY)
+      setActiveBatchId(null)
       setError(getErrorMessage(requestError, 'Could not restore the saved receipt batch.'))
     }
   }, [])
@@ -532,13 +534,27 @@ function BulkUploadPanel({
           error: completed ? '' : result.message || result.warnings.join(' ') || 'No usable receipt data was extracted.',
         }
       }))
+      const processedSuccessCount = batchResult.results.filter(
+        candidate => candidate.processing_status === 'processed',
+      ).length
+      if (processedSuccessCount === 0) {
+        setReportAvailable(false)
+        setStage(-1)
+        setError('OCR extraction failed for all receipts in this batch. Review the per-file errors below and retry.')
+        void refreshBatchHistory()
+        onProcessed()
+        return
+      }
       setStage(3)
       setStage(4)
       const report = await generateGroupedBatchPdf(batchId, batchTitle.trim() || null, includeRawText)
-      setReportAvailable(true)
-      setError('')
-      setStage(5)
       setReportAvailable(Boolean(report.blob.size))
+      setError(
+        processedSuccessCount < batchResult.results.length
+          ? `${processedSuccessCount} of ${batchResult.results.length} receipt(s) extracted; ${batchResult.results.length - processedSuccessCount} failed.`
+          : '',
+      )
+      setStage(5)
       void refreshBatchHistory()
       onProcessed()
     } catch (requestError) {
@@ -911,7 +927,7 @@ function BulkUploadPanel({
 
           <div className="batch-progress">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-              <span className="tabular-nums">{overallProgress}% overall · {completed} successful · {failed} failed · {queue.length - completed - failed} pending</span>
+              <span className="tabular-nums">Total: {queue.length} · Extracted: {completed} · Failed: {failed} · Pending: {queue.length - completed - failed} · Progress: {overallProgress}%</span>
             </div>
             <progress value={overallProgress} max="100">{overallProgress}%</progress>
           </div>

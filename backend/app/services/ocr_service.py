@@ -1,8 +1,6 @@
 import os
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
-from threading import Lock
 from typing import Callable, Iterator
 
 import cv2
@@ -14,12 +12,9 @@ from .document_service import upright_pil_image
 from .extraction_service import DEFAULT_FIELDS, extract_configured_fields, legacy_field_map
 
 
-OCR_ENGINES = {"easyocr", "tesseract", "paddle", "trocr"}
-TROCR_MODEL_ID = "microsoft/trocr-base-handwritten"
+OCR_ENGINES = {"tesseract"}
 MAX_OCR_IMAGE_PIXELS = 40_000_000
 MAX_OCR_IMAGE_SIDE = 3000
-_EASYOCR_READER = None
-_EASYOCR_READER_LOCK = Lock()
 
 
 class OCRProcessingError(ValueError):
@@ -82,79 +77,6 @@ def _prepare_natural_rgb(image: np.ndarray) -> np.ndarray:
         )
         rgb = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     return rgb
-
-
-def _prepare_easyocr_image(image: np.ndarray, language: str = "eng") -> np.ndarray:
-    rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB) if image.ndim == 2 else image
-    height, width = rgb.shape[:2]
-    longest_side = max(height, width)
-    if longest_side > MAX_OCR_IMAGE_SIDE:
-        scale = MAX_OCR_IMAGE_SIDE / longest_side
-        rgb = cv2.resize(
-            rgb,
-            None,
-            fx=scale,
-            fy=scale,
-            interpolation=cv2.INTER_AREA,
-        )
-    elif longest_side < MAX_OCR_IMAGE_SIDE and (
-        longest_side < 1200 or language in {"kan", "eng+kan"}
-    ):
-        scale = min(1.5, MAX_OCR_IMAGE_SIDE / longest_side)
-        rgb = cv2.resize(
-            rgb,
-            None,
-            fx=scale,
-            fy=scale,
-            interpolation=cv2.INTER_CUBIC,
-        )
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-    lightness, a_channel, b_channel = cv2.split(lab)
-    if float(np.std(lightness)) < 15:
-        lightness = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(lightness)
-    return cv2.cvtColor(
-        cv2.merge((lightness, a_channel, b_channel)),
-        cv2.COLOR_LAB2RGB,
-    )
-
-
-def _get_easyocr_reader():
-    global _EASYOCR_READER
-    if _EASYOCR_READER is None:
-        with _EASYOCR_READER_LOCK:
-            if _EASYOCR_READER is None:
-                try:
-                    import easyocr
-
-                    _EASYOCR_READER = easyocr.Reader(["kn", "en"], gpu=False, verbose=False)
-                except Exception as exc:
-                    raise OCRProcessingError(f"EasyOCR initialization failed: {exc}") from exc
-    return _EASYOCR_READER
-
-
-def _easyocr_text(
-    image: np.ndarray,
-    language: str,
-) -> tuple[str, list[str], float | None]:
-    predictions = _get_easyocr_reader().readtext(
-        _prepare_easyocr_image(image, language),
-        detail=1,
-        paragraph=False,
-    )
-    texts = []
-    polygons = []
-    confidences = []
-    for prediction in predictions:
-        if len(prediction) < 3:
-            continue
-        polygon, text, confidence = prediction[:3]
-        if float(confidence) < 0.1 or not str(text).strip():
-            continue
-        texts.append(str(text).strip())
-        polygons.append(polygon)
-        confidences.append(float(confidence))
-    confidence = sum(confidences) / len(confidences) if confidences else None
-    return _reconstruct_lines(texts, polygons), [], confidence
 
 
 def is_usable_ocr_text(text: str) -> bool:
@@ -306,189 +228,30 @@ def _tesseract_text(
     return text, warnings, confidence
 
 
-def _paddle_engine(language: str):
-    os.environ["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
-    import torch  # Load the PyTorch DLLs before Paddle on Windows.
-    from paddleocr import PaddleOCR
-
-    return PaddleOCR(
-        lang="ka" if language == "kan" else "en",
-        device="cpu",
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-    )
-
-
-@lru_cache(maxsize=2)
-def _get_paddle_engine(language: str = "eng"):
-    return _paddle_engine(language)
-
-
-def _reconstruct_lines(texts: list[str], polygons: list) -> str:
-    if not texts:
-        return ""
-    if len(polygons) != len(texts):
-        return "\n".join(text for text in texts if text)
-
-    entries = []
-    heights = []
-    for text, polygon in zip(texts, polygons):
-        clean = str(text).strip()
-        if not clean:
-            continue
-        points = np.asarray(polygon, dtype=np.float32)
-        if points.ndim != 2 or points.shape[0] < 2:
-            entries.append((0.0, 0.0, 20.0, clean))
-            continue
-        x_min = float(np.min(points[:, 0]))
-        y_min = float(np.min(points[:, 1]))
-        y_max = float(np.max(points[:, 1]))
-        height = max(8.0, y_max - y_min)
-        heights.append(height)
-        entries.append((x_min, (y_min + y_max) / 2.0, height, clean))
-
-    if not entries:
-        return ""
-
-    median_height = float(np.median(heights)) if heights else 20.0
-    y_tolerance = max(10.0, median_height * 0.55)
-    entries.sort(key=lambda item: (item[1], item[0]))
-
-    rows: list[list[tuple[float, float, float, str]]] = []
-    for entry in entries:
-        if not rows:
-            rows.append([entry])
-            continue
-        row_y = sum(item[1] for item in rows[-1]) / len(rows[-1])
-        if abs(entry[1] - row_y) <= y_tolerance:
-            rows[-1].append(entry)
-        else:
-            rows.append([entry])
-
-    lines = []
-    for row in rows:
-        row.sort(key=lambda item: item[0])
-        lines.append("   ".join(item[3] for item in row))
-    return "\n".join(lines)
-
-
-def _paddle_text(image: np.ndarray, language: str) -> tuple[str, list[np.ndarray]]:
-    rgb_image = _prepare_natural_rgb(image)
-    selected_language = "kan" if language in {"kan", "eng+kan"} else "eng"
-    predictions = list(_get_paddle_engine(selected_language).predict(rgb_image))
-    texts = []
-    polygons = []
-    for prediction in predictions:
-        texts.extend(prediction.get("rec_texts", []))
-        polys = prediction.get("dt_polys")
-        if polys is None or len(polys) == 0:
-            polys = prediction.get("rec_polys", [])
-        polygons.extend(polys)
-    return _reconstruct_lines(texts, polygons), polygons
-
-
-@lru_cache(maxsize=1)
-def _get_trocr_components():
-    import torch
-    from transformers import TrOCRProcessor, VisionEncoderDecoderModel
-
-    try:
-        processor = TrOCRProcessor.from_pretrained(TROCR_MODEL_ID, local_files_only=True)
-        model = VisionEncoderDecoderModel.from_pretrained(
-            TROCR_MODEL_ID, local_files_only=True
-        ).to("cpu")
-    except OSError:
-        processor = TrOCRProcessor.from_pretrained(TROCR_MODEL_ID)
-        model = VisionEncoderDecoderModel.from_pretrained(TROCR_MODEL_ID).to("cpu")
-    model.eval()
-    return torch, processor, model
-
-
-def _trocr_text(image: np.ndarray, language: str) -> tuple[str, list[str]]:
-    if language == "kan":
-        raise OCRProcessingError("TrOCR supports English handwriting, not Kannada")
-    rgb_image = _prepare_natural_rgb(image)
-    _, polygons = _paddle_text(rgb_image, "eng")
-    height, width = rgb_image.shape[:2]
-    line_crops = []
-    boxes = []
-    for polygon in polygons:
-        points = np.asarray(polygon, dtype=np.int32)
-        x, y, box_width, box_height = cv2.boundingRect(points)
-        x1 = max(0, x - 3)
-        y1 = max(0, y - 3)
-        x2 = min(width, x + box_width + 3)
-        y2 = min(height, y + box_height + 3)
-        if x2 > x1 and y2 > y1:
-            boxes.append((y1, x1, rgb_image[y1:y2, x1:x2]))
-    line_crops.extend(crop for _, _, crop in sorted(boxes, key=lambda item: (item[0], item[1])))
-    if not line_crops:
-        return "", ["PaddleOCR did not detect text lines for TrOCR."]
-
-    torch, processor, model = _get_trocr_components()
-    pixel_values = processor(images=line_crops, return_tensors="pt").pixel_values
-    with torch.inference_mode():
-        generated = model.generate(pixel_values, max_new_tokens=128)
-    text = "\n".join(processor.batch_decode(generated, skip_special_tokens=True))
-    warnings = (
-        ["TrOCR recognizes English handwriting only; Kannada text may be missed."]
-        if language == "eng+kan"
-        else []
-    )
-    return text, warnings
-
-
 def _run_page(
     image: np.ndarray,
     engine: str,
     language: str,
     allow_fallback: bool = True,
 ) -> tuple[str, str, list[str], float | None]:
-    runners = {
-        "easyocr": lambda: _easyocr_text(image, language),
-        "tesseract": lambda: _tesseract_text(image, language),
-        "paddle": lambda: _paddle_text(image, language)[0],
-        "trocr": lambda: _trocr_text(image, language),
-    }
-    fallback_order = {
-        "easyocr": ("easyocr",),
-        "tesseract": ("tesseract", "paddle"),
-        "paddle": ("paddle", "tesseract"),
-        "trocr": ("trocr", "paddle", "tesseract"),
-    }
-    warnings = []
-    candidates = fallback_order[engine] if allow_fallback else (engine,)
-    for candidate in candidates:
-        try:
-            result = runners[candidate]()
-            if isinstance(result, tuple):
-                if len(result) == 3:
-                    text, engine_warnings, confidence = result
-                else:
-                    text, engine_warnings = result
-                    confidence = None
-                warnings.extend(engine_warnings)
-            else:
-                text = result
-                confidence = None
-            text = text.strip()
-        except Exception as exc:
-            warnings.append(f"{candidate} OCR failed: {exc}")
-            continue
-        if is_usable_ocr_text(text):
-            if candidate == "paddle" and language == "eng+kan":
-                warnings.append("PaddleOCR used its Kannada model; English text may not be recognized.")
-            if candidate != engine:
-                warnings.append(f"{engine} returned no usable text; {candidate} was used as fallback.")
-            return text, candidate, warnings, confidence
-        warnings.append(f"{candidate} OCR returned no readable text.")
+    del allow_fallback
+    warnings: list[str] = []
+    try:
+        text, engine_warnings, confidence = _tesseract_text(image, language)
+        warnings.extend(engine_warnings)
+        text = text.strip()
+    except Exception as exc:
+        warnings.append(f"{engine} OCR failed: {exc}")
+        return "", engine, warnings, None
+    if is_usable_ocr_text(text):
+        return text, "tesseract", warnings, confidence
+    warnings.append("tesseract OCR returned no readable text.")
     return "", engine, warnings, None
 
 
 def extract_document_text(
     path: Path,
-    engine: str = "easyocr",
+    engine: str = "tesseract",
     language: str = "eng+kan",
     allow_fallback: bool = True,
 ) -> OCRTextResult:
@@ -547,26 +310,8 @@ def extract_local_fallback(
     language: str,
     handwritten: bool = False,
 ) -> OCRTextResult:
-    result = extract_document_text(path, "tesseract", language)
-    if not handwritten or language == "kan":
-        return result
-
-    trocr_result = extract_document_text(path, "trocr", language)
-    warnings = list(dict.fromkeys(result.warnings + trocr_result.warnings))
-    if trocr_result.raw_text.strip():
-        warnings.append("Local TrOCR was used as an additional English handwriting fallback.")
-        return OCRTextResult(
-            raw_text=trocr_result.raw_text,
-            engine=trocr_result.engine,
-            warnings=list(dict.fromkeys(warnings)),
-            page_count=trocr_result.page_count,
-        )
-    return OCRTextResult(
-        raw_text=result.raw_text,
-        engine=result.engine,
-        warnings=list(dict.fromkeys(warnings)),
-        page_count=result.page_count,
-    )
+    del handwritten
+    return extract_document_text(path, "tesseract", language)
 
 
 def extract_receipt_text(path: Path) -> str:

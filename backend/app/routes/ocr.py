@@ -1,5 +1,7 @@
 import json
+import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -55,6 +57,8 @@ from ..services.ocr_service import (
     extract_document_text,
     is_usable_ocr_text,
 )
+
+logger = logging.getLogger("receiptiq.ocr")
 from ..services.transaction_service import update_duplicate_status
 from .receipts import resolve_receipt_path
 
@@ -127,13 +131,13 @@ def _is_handwritten_document(document_type: str) -> bool:
 
 
 def _primary_ocr_engine(language: str, handwritten: bool) -> str:
-    if handwritten and language == "eng":
-        return "trocr"
-    return "easyocr" if language == "eng" else "tesseract"
+    del language, handwritten
+    return "tesseract"
 
 
 def _ocr_confidence_threshold(engine: str) -> float:
-    return 0.45 if engine == "easyocr" else 70.0
+    del engine
+    return 70.0
 
 
 def _ocr_result_is_confident(result: OCRTextResult) -> bool:
@@ -142,18 +146,6 @@ def _ocr_result_is_confident(result: OCRTextResult) -> bool:
     if result.confidence is None:
         return True
     return result.confidence >= _ocr_confidence_threshold(result.engine)
-
-
-def _ocr_quality_score(result: OCRTextResult) -> float:
-    if not is_usable_ocr_text(result.raw_text):
-        return -1.0
-    if result.confidence is None:
-        return 0.0
-    return (
-        result.confidence
-        if result.engine == "easyocr"
-        else result.confidence / 100.0
-    )
 
 
 def _recognize_with_engine(
@@ -380,46 +372,27 @@ def _order_and_complete_category_fields(
     return ordered
 
 
-def _process_receipt(
-    receipt: Receipt,
-    template: ExtractionTemplate,
-    db: Session,
-    current_user: User,
+def _extract_receipt_payload(
+    path: Path,
+    definitions: list[dict],
+    document_type: str,
     language: str,
-    use_category_fields: bool = False,
-) -> OcrResult:
-    path = resolve_receipt_path(receipt.file_path)
+    gemini_enabled: bool,
+    category_all_fields: list[dict] | None,
+) -> tuple[str, str, list[dict], list[dict], list[str]]:
     if not path.is_file():
-        receipt.processing_status = "failed"
-        db.commit()
         raise OCRProcessingError("Receipt file not found")
 
-    category_all_fields, category_ocr_fields, category_doc_type = (
-        _category_extraction_config(receipt) if use_category_fields else (None, None, None)
-    )
-    definitions = category_ocr_fields if category_ocr_fields is not None else _template_fields(template)
-    document_type = category_doc_type or template.document_type
-    warnings = []
+    warnings: list[str] = []
     handwritten = _is_handwritten_document(document_type)
     primary_engine = _primary_ocr_engine(language, handwritten)
-    primary_result, primary_error = _recognize_with_engine(path, primary_engine, language)
-    if primary_result is not None:
-        warnings.extend(primary_result.warnings)
-    else:
-        if primary_error:
-            warnings.append(primary_error)
-        primary_result = None
-
-    raw_text = primary_result.raw_text if primary_result else ""
-    result_engine = primary_result.engine if primary_result else primary_engine
-    fields = []
-    items = []
+    raw_text = ""
+    result_engine = primary_engine
+    fields: list[dict] = []
+    items: list[dict] = []
     gemini_used = False
-    primary_is_confident = bool(
-        primary_result and _ocr_result_is_confident(primary_result)
-    )
 
-    if not primary_is_confident and current_user.gemini_ocr_enabled:
+    if gemini_enabled:
         try:
             gemini_result = extract_with_gemini(path, definitions, document_type)
             raw_text = gemini_result["raw_text"]
@@ -442,70 +415,15 @@ def _process_receipt(
             detail = getattr(exc, "detail", None)
             warnings.append(f"{base_msg} ({detail})" if detail else base_msg)
 
-    if not gemini_used and not primary_is_confident:
-        fallback_engines = (
-            ["easyocr", "tesseract"]
-            if primary_engine == "trocr"
-            else ["tesseract" if primary_engine == "easyocr" else "easyocr"]
-        )
-        selected_result = primary_result
-        for fallback_engine in fallback_engines:
-            fallback_result, fallback_error = _recognize_with_engine(
-                path,
-                fallback_engine,
-                language,
-            )
-            if fallback_result is None:
-                if fallback_error:
-                    warnings.append(fallback_error)
-                continue
-            warnings.extend(fallback_result.warnings)
-            if not is_usable_ocr_text(fallback_result.raw_text):
-                continue
-            if (
-                selected_result is None
-                or not is_usable_ocr_text(selected_result.raw_text)
-                or _ocr_quality_score(fallback_result)
-                > 1.5 * _ocr_quality_score(selected_result)
-            ):
-                selected_result = fallback_result
-            if _ocr_result_is_confident(fallback_result):
-                break
-
-        if (
-            not selected_result
-            or not _ocr_result_is_confident(selected_result)
-        ):
-            paddle_result, paddle_error = _recognize_with_engine(path, "paddle", language)
-            if paddle_result is None:
-                if paddle_error:
-                    warnings.append(paddle_error)
-            else:
-                warnings.extend(paddle_result.warnings)
-                if is_usable_ocr_text(paddle_result.raw_text):
-                    if (
-                        not selected_result
-                        or not is_usable_ocr_text(selected_result.raw_text)
-                        or _ocr_quality_score(paddle_result)
-                        > 1.5 * _ocr_quality_score(selected_result)
-                    ):
-                        selected_result = paddle_result
-                    else:
-                        warnings.append(
-                            "PaddleOCR returned text without comparable confidence; "
-                            "the stronger measured local result was retained."
-                        )
-
-        if selected_result:
-            raw_text = selected_result.raw_text
-            result_engine = selected_result.engine
-            if result_engine != primary_engine:
-                warnings.append(
-                    f"{primary_engine} returned low-confidence or unusable text; "
-                    f"{result_engine} was selected."
-                )
-
     if not gemini_used:
+        primary_result, primary_error = _recognize_with_engine(path, primary_engine, language)
+        if primary_result is not None:
+            warnings.extend(primary_result.warnings)
+            raw_text = primary_result.raw_text
+            result_engine = primary_result.engine
+        else:
+            if primary_error:
+                warnings.append(primary_error)
         items = extract_line_items(raw_text)
         fields = organize_extraction_sections(
             raw_text,
@@ -530,19 +448,38 @@ def _process_receipt(
 
     reconcile_amount_fields(fields, warnings)
 
-    usable_raw_text = re.sub(r"(?m)^--- Page \d+ ---\s*$", "", raw_text)
-    usable_raw_text = usable_raw_text.replace("[Page could not be rendered]", "").strip()
-    has_usable_data = bool(
-        usable_raw_text
-        or items
-        or any(field.get("value") and field["value"].strip() for field in fields)
+    non_empty_field_count = sum(
+        1 for field in fields if field.get("value") is not None and str(field["value"]).strip()
     )
+    has_usable_data = bool(non_empty_field_count > 0 or len(items) > 0)
     if not has_usable_data:
-        receipt.processing_status = "failed"
-        db.commit()
-        reason = "; ".join(warnings) if warnings else "No readable text could be extracted from this document."
+        reason = (
+            "; ".join(warnings)
+            if warnings
+            else "No structured receipt fields could be extracted from this document."
+        )
         raise OCRProcessingError(reason)
 
+    logger.info(
+        "OCR extraction finished: engine=%s non_empty_fields=%d items=%d",
+        result_engine,
+        non_empty_field_count,
+        len(items),
+    )
+    return raw_text, result_engine, fields, items, warnings
+
+
+def _save_receipt_payload(
+    receipt: Receipt,
+    template: ExtractionTemplate,
+    db: Session,
+    current_user: User,
+    raw_text: str,
+    result_engine: str,
+    fields: list[dict],
+    items: list[dict],
+    warnings: list[str],
+) -> OcrResult:
     extraction = (
         db.query(ReceiptExtraction)
         .filter(
@@ -573,15 +510,66 @@ def _process_receipt(
         receipt.batch.report_title = None
     db.commit()
     db.refresh(extraction)
+    logger.info(
+        "OCR extraction persisted: receipt_id=%s batch_id=%s engine=%s",
+        receipt.id,
+        receipt.batch_id,
+        result_engine,
+    )
     return _stored_result(receipt, extraction).model_copy(
         update={"message": "Review and correct the extracted fields before saving."}
+    )
+
+
+def _process_receipt(
+    receipt: Receipt,
+    template: ExtractionTemplate,
+    db: Session,
+    current_user: User,
+    language: str,
+    use_category_fields: bool = False,
+) -> OcrResult:
+    path = resolve_receipt_path(receipt.file_path)
+    if not path.is_file():
+        receipt.processing_status = "failed"
+        db.commit()
+        raise OCRProcessingError("Receipt file not found")
+
+    category_all_fields, category_ocr_fields, category_doc_type = (
+        _category_extraction_config(receipt) if use_category_fields else (None, None, None)
+    )
+    definitions = category_ocr_fields if category_ocr_fields is not None else _template_fields(template)
+    document_type = category_doc_type or template.document_type
+    try:
+        raw_text, result_engine, fields, items, warnings = _extract_receipt_payload(
+            path=path,
+            definitions=definitions,
+            document_type=document_type,
+            language=language,
+            gemini_enabled=bool(current_user.gemini_ocr_enabled),
+            category_all_fields=category_all_fields,
+        )
+    except (OCRProcessingError, OSError):
+        receipt.processing_status = "failed"
+        db.commit()
+        raise
+    return _save_receipt_payload(
+        receipt=receipt,
+        template=template,
+        db=db,
+        current_user=current_user,
+        raw_text=raw_text,
+        result_engine=result_engine,
+        fields=fields,
+        items=items,
+        warnings=warnings,
     )
 
 
 @router.post("/{receipt_id}", response_model=OcrResult)
 def scan_receipt(
     receipt_id: int,
-    engine: Literal["gemini", "tesseract", "paddle", "trocr"] | None = Query(default=None),
+    engine: Literal["gemini", "tesseract"] | None = Query(default=None),
     language: Literal["eng", "kan", "eng+kan"] = Query(default="eng+kan"),
     template_id: int | None = Query(default=None, gt=0),
     consent: bool | None = Query(default=None),
@@ -668,18 +656,50 @@ def scan_receipt_batch(
     batch.report_title = None
     db.commit()
 
-    results = []
+    use_category_fields_default = template_id is None
+    prepared_jobs = []
     for receipt in receipts:
-        try:
-            results.append(_process_receipt(
-                receipt,
-                template,
-                db,
-                current_user,
-                language,
-                use_category_fields=(template_id is None and receipt.category_id is not None),
-            ))
-        except (OCRProcessingError, OSError) as exc:
+        path = resolve_receipt_path(receipt.file_path)
+        use_cat = use_category_fields_default and receipt.category_id is not None
+        category_all_fields, category_ocr_fields, category_doc_type = (
+            _category_extraction_config(receipt) if use_cat else (None, None, None)
+        )
+        definitions = category_ocr_fields if category_ocr_fields is not None else _template_fields(template)
+        document_type = category_doc_type or template.document_type
+        prepared_jobs.append((receipt, path, definitions, document_type, category_all_fields))
+
+    gemini_enabled = bool(current_user.gemini_ocr_enabled)
+
+    def _run_job(job):
+        _receipt, path, definitions, document_type, category_all_fields = job
+        return _extract_receipt_payload(
+            path=path,
+            definitions=definitions,
+            document_type=document_type,
+            language=language,
+            gemini_enabled=gemini_enabled,
+            category_all_fields=category_all_fields,
+        )
+
+    extracted_outcomes: list[tuple[tuple | None, Exception | None]] = []
+    if len(prepared_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(prepared_jobs))) as executor:
+            futures = [executor.submit(_run_job, job) for job in prepared_jobs]
+            for future in futures:
+                try:
+                    extracted_outcomes.append((future.result(), None))
+                except (OCRProcessingError, OSError) as exc:
+                    extracted_outcomes.append((None, exc))
+    else:
+        for job in prepared_jobs:
+            try:
+                extracted_outcomes.append((_run_job(job), None))
+            except (OCRProcessingError, OSError) as exc:
+                extracted_outcomes.append((None, exc))
+
+    results = []
+    for (receipt, *_), (payload, err) in zip(prepared_jobs, extracted_outcomes):
+        if err is not None or payload is None:
             receipt.processing_status = "failed"
             db.commit()
             results.append(_result(
@@ -689,10 +709,23 @@ def scan_receipt_batch(
                 fields=[],
                 items=[],
                 engine=None,
-                warnings=[str(exc)],
+                warnings=[str(err)] if err else ["Extraction failed for this receipt."],
                 template_id=template.id,
                 saved=False,
                 message="Extraction failed for this receipt.",
+            ))
+        else:
+            raw_text, result_engine, fields, items, warnings = payload
+            results.append(_save_receipt_payload(
+                receipt=receipt,
+                template=template,
+                db=db,
+                current_user=current_user,
+                raw_text=raw_text,
+                result_engine=result_engine,
+                fields=fields,
+                items=items,
+                warnings=warnings,
             ))
 
     successful_count = sum(result.processing_status == "processed" for result in results)

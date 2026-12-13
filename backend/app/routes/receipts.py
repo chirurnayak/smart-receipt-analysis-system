@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, extract, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from ..auth import get_current_user
@@ -39,6 +39,7 @@ from ..schemas import (
 from ..services.category_fields import sync_extraction_summary_columns
 from ..services.document_service import combine_documents_to_pdf
 from ..services.entity_service import assign_receipt_entity_group, update_receipt_entity_name
+from ..services.storage_service import delete_stored_file, materialize_stored_file, upload_receipt_bytes
 
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
@@ -55,6 +56,8 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def resolve_receipt_path(file_path: str) -> Path:
+    if file_path.startswith("supabase://"):
+        return materialize_stored_file(file_path)
     path = Path(file_path)
     if path.is_file():
         return path
@@ -65,7 +68,7 @@ def resolve_receipt_path(file_path: str) -> Path:
     return path
 
 
-def validate_and_save(upload: UploadFile) -> tuple[str, str]:
+def validate_and_save(upload: UploadFile, user_id: int | None = None) -> tuple[str, str, str]:
     original_name = Path(upload.filename or "receipt").name
     suffix = Path(original_name).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -80,9 +83,15 @@ def validate_and_save(upload: UploadFile) -> tuple[str, str]:
         raise HTTPException(status_code=413, detail="File exceeds maximum upload size")
 
     stored_name = f"{uuid.uuid4().hex}{suffix}"
-    file_path = UPLOAD_DIR / stored_name
-    file_path.write_bytes(content)
-    return original_name, stored_name
+    object_key = f"user_{user_id}/{stored_name}" if user_id is not None else stored_name
+    stored_path = upload_receipt_bytes(
+        object_key=object_key,
+        content=content,
+        content_type=content_type,
+        local_dir=UPLOAD_DIR,
+        local_filename=stored_name,
+    )
+    return original_name, stored_name, stored_path
 
 
 def _validate_category_id(db: Session, user: User, category_id: int | None) -> int | None:
@@ -102,12 +111,12 @@ def upload_receipt(
     current_user: User = Depends(get_current_user),
 ):
     validated_category_id = _validate_category_id(db, current_user, category_id)
-    original_name, stored_name = validate_and_save(file)
+    original_name, stored_name, stored_path = validate_and_save(file, current_user.id)
     receipt = Receipt(
         user_id=current_user.id,
         original_filename=original_name,
         stored_filename=stored_name,
-        file_path=str(UPLOAD_DIR / stored_name),
+        file_path=stored_path,
         category_id=validated_category_id,
     )
     db.add(receipt)
@@ -133,13 +142,13 @@ def upload_receipts(
         if batch is None or batch.user_id != current_user.id:
             raise HTTPException(status_code=404, detail="Receipt batch not found")
 
-    saved_files: list[tuple[str, str, Path]] = []
+    saved_files: list[tuple[str, str, str]] = []
     source_pdf_path: Path | None = None
     previous_source_path = Path(batch.source_pdf_path) if batch and batch.source_pdf_path else None
     try:
         for upload in files:
-            original_name, stored_name = validate_and_save(upload)
-            saved_files.append((original_name, stored_name, UPLOAD_DIR / stored_name))
+            original_name, stored_name, stored_path = validate_and_save(upload, current_user.id)
+            saved_files.append((original_name, stored_name, stored_path))
 
         if batch is None:
             batch = ReceiptBatch(
@@ -158,7 +167,7 @@ def upload_receipts(
         document_paths = [
             resolve_receipt_path(receipt.file_path)
             for receipt in existing_receipts
-        ] + [stored_path for _, _, stored_path in saved_files]
+        ] + [resolve_receipt_path(stored_path) for _, _, stored_path in saved_files]
         source_pdf = combine_documents_to_pdf(document_paths)
         batch_directory = UPLOAD_DIR / "batches"
         batch_directory.mkdir(parents=True, exist_ok=True)
@@ -190,14 +199,14 @@ def upload_receipts(
     except ValueError as exc:
         db.rollback()
         for _, _, saved_path in saved_files:
-            saved_path.unlink(missing_ok=True)
+            delete_stored_file(saved_path)
         if source_pdf_path is not None:
             source_pdf_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception:
         db.rollback()
         for _, _, saved_path in saved_files:
-            saved_path.unlink(missing_ok=True)
+            delete_stored_file(saved_path)
         if source_pdf_path is not None:
             source_pdf_path.unlink(missing_ok=True)
         raise
@@ -309,13 +318,13 @@ def filter_receipts_query(
         transaction_date_filters.append(Transaction.transaction_date <= date_to)
         upload_date_filters.append(Receipt.upload_date <= date_to)
     if month is not None:
-        extraction_date_filters.append(func.strftime("%m", ReceiptExtraction.extracted_date) == f"{month:02d}")
-        transaction_date_filters.append(func.strftime("%m", Transaction.transaction_date) == f"{month:02d}")
-        upload_date_filters.append(func.strftime("%m", Receipt.upload_date) == f"{month:02d}")
+        extraction_date_filters.append(extract("month", ReceiptExtraction.extracted_date) == month)
+        transaction_date_filters.append(extract("month", Transaction.transaction_date) == month)
+        upload_date_filters.append(extract("month", Receipt.upload_date) == month)
     if year is not None:
-        extraction_date_filters.append(func.strftime("%Y", ReceiptExtraction.extracted_date) == str(year))
-        transaction_date_filters.append(func.strftime("%Y", Transaction.transaction_date) == str(year))
-        upload_date_filters.append(func.strftime("%Y", Receipt.upload_date) == str(year))
+        extraction_date_filters.append(extract("year", ReceiptExtraction.extracted_date) == year)
+        transaction_date_filters.append(extract("year", Transaction.transaction_date) == year)
+        upload_date_filters.append(extract("year", Receipt.upload_date) == year)
     if extraction_date_filters:
         matching_extraction_date = db.query(ReceiptExtraction.id).filter(
             ReceiptExtraction.receipt_id == Receipt.id,
@@ -881,7 +890,7 @@ def preview_receipt(receipt_id: int, db: Session = Depends(get_db), current_user
 @router.delete("/{receipt_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_receipt(receipt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     receipt = owned_receipt(receipt_id, db, current_user)
-    path = resolve_receipt_path(receipt.file_path)
+    stored_file_ref = receipt.file_path
     batch = receipt.batch
     old_source_path = Path(batch.source_pdf_path) if batch and batch.source_pdf_path else None
     replacement_source_path = None
@@ -924,7 +933,6 @@ def delete_receipt(receipt_id: int, db: Session = Depends(get_db), current_user:
     else:
         db.delete(receipt)
         db.commit()
-    if path.is_file():
-        path.unlink(missing_ok=True)
+    delete_stored_file(stored_file_ref)
     if old_source_path and old_source_path != replacement_source_path:
         old_source_path.unlink(missing_ok=True)

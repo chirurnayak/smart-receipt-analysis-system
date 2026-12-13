@@ -1,5 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
+import json
+import logging
 import os
 from pathlib import Path
 import uuid
@@ -24,6 +26,7 @@ from ..services.export_service import (
 
 
 router = APIRouter(prefix="/exports", tags=["exports"])
+logger = logging.getLogger("receiptiq.exports")
 
 
 def _load_receipt_documents(
@@ -292,6 +295,27 @@ def export_consolidated_pdf(
         ReceiptExtraction.receipt_id.in_(receipt_ids),
     ).all()
     extraction_by_receipt = {item.receipt_id: item for item in extractions}
+    extracted_field_total = 0
+    for ext in extractions:
+        try:
+            parsed_fields = json.loads(ext.fields_json or "[]")
+            extracted_field_total += sum(
+                1 for f in parsed_fields if f.get("value") is not None and str(f["value"]).strip()
+            )
+        except (TypeError, ValueError):
+            pass
+    logger.info(
+        "Consolidated PDF export: batch_id=%s receipts=%d extractions=%d extracted_fields=%d",
+        batch.id if batch else None,
+        len(receipts),
+        len(extractions),
+        extracted_field_total,
+    )
+    if batch is not None and extracted_field_total == 0:
+        raise HTTPException(
+            status_code=422,
+            detail="No usable extracted receipt data is available for this batch. Please re-run OCR or review failed receipts.",
+        )
     try:
         if batch is not None:
             documents = [

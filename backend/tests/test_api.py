@@ -298,6 +298,57 @@ def test_category_crud_assignment_filters_analytics_and_user_isolation(client, a
     assert unassigned.json()["category_id"] is None
 
 
+def test_list_receipt_batches_counts_and_user_isolation(client, auth_headers):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (40, 40), color=(255, 255, 255)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    # Create two batches for user 1
+    b1 = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[
+            ("files", ("b1_a.png", png_bytes, "image/png")),
+            ("files", ("b1_b.png", png_bytes, "image/png")),
+        ],
+    )
+    assert b1.status_code == 201
+    batch1_id = b1.json()[0]["batch_id"]
+
+    b2 = client.post(
+        "/api/v1/receipts/bulk",
+        headers=auth_headers,
+        files=[("files", ("b2_a.png", png_bytes, "image/png"))],
+    )
+    assert b2.status_code == 201
+    batch2_id = b2.json()[0]["batch_id"]
+
+    res = client.get("/api/v1/receipts/batches", headers=auth_headers)
+    assert res.status_code == 200
+    by_id = {row["batch_id"]: row for row in res.json()}
+    assert by_id[batch1_id]["receipt_count"] == 2
+    assert by_id[batch2_id]["receipt_count"] == 1
+
+    # Register & login a second user -> must not see user 1's batches
+    client.post(
+        "/api/v1/auth/register",
+        json={"name": "Batch Isolation User", "email": "batch_iso@example.com", "password": "Password123!"},
+    )
+    token2 = client.post(
+        "/api/v1/auth/login",
+        json={"email": "batch_iso@example.com", "password": "Password123!"},
+    ).json()["access_token"]
+    other_res = client.get(
+        "/api/v1/receipts/batches",
+        headers={"Authorization": f"Bearer {token2}"},
+    )
+    assert other_res.status_code == 200
+    assert other_res.json() == []
+
+
 def test_filtered_receipt_pdf_export_includes_category_scope(client, auth_headers):
     category = client.post(
         "/api/v1/categories",
