@@ -1,4 +1,8 @@
 {
     "python.terminal.useEnvFile": true,
-    "python-envs.defaultEnvManager": "ms-python.python:system"
+    "python-envs.defaultEnvManager": "ms-python.python:system",
+    "html.validate.styles": false,
+    "files.associations": {
+        "**/backend/app/templates/*.html": "jinja-html"
+    }
 }
