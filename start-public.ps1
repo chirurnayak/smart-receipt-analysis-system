@@ -65,6 +65,22 @@ function Wait-HttpReady {
     return $false
 }
 
+function Assert-CloudflareReachable {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $addrs = [System.Net.Dns]::GetHostAddresses('api.trycloudflare.com')
+            if ($addrs -and $addrs.Count -gt 0) {
+                return
+            }
+        } catch {
+            if ($attempt -lt 3) {
+                Start-Sleep -Seconds 2
+            }
+        }
+    }
+    throw "Cannot resolve 'api.trycloudflare.com' (no internet connection or DNS blocked). Connect to the internet (or set DNS to 1.1.1.1 / 8.8.8.8) and retry."
+}
+
 $cloudflaredExe = Resolve-Cloudflared
 $pythonCmd = (Get-Command python -ErrorAction Stop).Source
 $npmCmd = (Get-Command npm.cmd -ErrorAction Stop).Source
@@ -72,6 +88,8 @@ $npmCmd = (Get-Command npm.cmd -ErrorAction Stop).Source
 if (-not (Test-Path (Join-Path $FrontendDir 'node_modules'))) {
     throw "Missing web-app\node_modules. Run 'npm install' inside web-app first."
 }
+
+Assert-CloudflareReachable
 
 $startedProcesses = @()
 $hadOriginalEnvLocal = Test-Path $FrontendEnvLocal
