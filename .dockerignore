@@ -1,0 +1,17 @@
+.git
+.github
+.vscode
+android-app
+**/node_modules
+**/venv
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.env
+**/.env.*
+!**/.env.example
+backend/app.db*
+backend/uploads
+web-app/dist
+*.ps1

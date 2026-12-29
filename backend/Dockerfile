@@ -1,3 +1,14 @@
+FROM node:22-slim AS frontend-builder
+
+WORKDIR /frontend
+
+COPY web-app/package.json web-app/package-lock.json ./
+RUN npm ci
+
+COPY web-app/ ./
+RUN npm run build
+
+
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -13,6 +24,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpangoft2-1.0-0 \
     libgdk-pixbuf-2.0-0 \
     libffi8 \
+    libgl1 \
+    libglib2.0-0 \
     shared-mime-info \
     fonts-noto-core \
     fonts-noto-extra \
@@ -20,10 +33,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY backend/requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-COPY app ./app
+COPY backend/app ./app
+COPY --from=frontend-builder /frontend/dist ./dist
 
 EXPOSE 8001
 

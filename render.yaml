@@ -1,10 +1,10 @@
 services:
   - type: web
-    name: smart-receipt-api
+    name: receiptiq
     runtime: docker
     plan: free
-    rootDir: backend
-    dockerfilePath: ./Dockerfile
+    dockerfilePath: backend/Dockerfile
+    dockerContext: .
     healthCheckPath: /health
     envVars:
       - key: JWT_SECRET_KEY
